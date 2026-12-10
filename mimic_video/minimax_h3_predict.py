@@ -708,7 +708,7 @@ class MiniMaxH3PredictWrapper(Module):
                 hiddens = self._train_forward_item(latents, noise, encoder_states, text_token_tags, timestep, use_fixed_prefix, video_frames_mask = video_frames_mask, audio_rows = audio_rows, audio_noise = audio_noise)
             else:
                 per_item_hiddens = [
-                    self._train_forward_item(latents[i:i+1], noise[i:i+1], encoder_states[i:i+1], text_token_tags, timestep[i:i+1], use_fixed_prefix, video_frames_mask = video_frames_mask, audio_rows = audio_rows[i:i+1] if exists(audio_rows) else None, audio_noise = audio_noise[i:i+1] if exists(audio_noise) else None)
+                    self._train_forward_item(latents[i:i+1], noise[i:i+1], encoder_states[i:i+1], text_token_tags, timestep[i:i+1], use_fixed_prefix, video_frames_mask = video_frames_mask[i:i+1] if exists(video_frames_mask) else None, audio_rows = audio_rows[i:i+1] if exists(audio_rows) else None, audio_noise = audio_noise[i:i+1] if exists(audio_noise) else None)
                     for i in range(batch)
                 ]
 
