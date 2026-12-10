@@ -907,9 +907,9 @@ class MimicVideo(Module):
             cache_accumulation_step = step_idx >= (len(times) - num_cached_steps)
 
             if cache_accumulation_step:
-                pred_flow, intermediates = self.forward(actions = denoised, time = time, body_id = body_id, intermediates = intermediates, predict_num_future_latents = predict_num_future_latents, return_intermediates = True, **kwargs)
+                pred_flow, intermediates = self.forward(actions = denoised, normalize_actions = False, time = time, body_id = body_id, intermediates = intermediates, predict_num_future_latents = predict_num_future_latents, return_intermediates = True, **kwargs)
             else:
-                pred_flow = self.forward(actions = denoised, time = time, body_id = body_id, predict_num_future_latents = predict_num_future_latents, **kwargs)
+                pred_flow = self.forward(actions = denoised, normalize_actions = False, time = time, body_id = body_id, predict_num_future_latents = predict_num_future_latents, **kwargs)
 
             denoised = denoised + delta * pred_flow
 
@@ -947,7 +947,7 @@ class MimicVideo(Module):
             target = latents
 
             for _ in range(inversion_fixed_point_steps):
-                pred_flow = self.forward(actions = latents, time = time, body_id = body_id, **kwargs)
+                pred_flow = self.forward(actions = latents, normalize_actions = False, time = time, body_id = body_id, **kwargs)
                 latents = target - delta * pred_flow
 
         return latents
@@ -966,6 +966,7 @@ class MimicVideo(Module):
         self,
         *,
         actions = None,                 # (b na d)
+        normalize_actions = True,       # False when the actions are already normalized - the latents of the sampling ode and its inversion
         joint_state,                    # (b)
         body_id = 0,                    # which embodiment this batch of actions belongs to
         task_ids = None,                # (b)
@@ -1016,7 +1017,7 @@ class MimicVideo(Module):
         normalizer = self.action_normalizer[body_id] if exists(self.action_normalizer) else None
         joint_normalizer = self.joint_normalizer[body_id] if exists(self.joint_normalizer) else None
 
-        if exists(normalizer):
+        if exists(normalizer) and normalize_actions:
             actions = normalizer.normalize(actions)
 
         batch, seq_len = shape(actions, 'b n ... -> b n')
