@@ -276,6 +276,51 @@ def test_action_to_noise_latents(action_stats_given):
 
     assert sampled.shape == actions.shape
 
+def test_sampling_normalizes_actions_once():
+    # the sampling ode runs on normalized latents - forward must not normalize them again,
+    # so at time 0 the action tokens see the noise latents, as in training
+
+    from mimic_video.mimic_video import MimicVideo
+
+    torch.manual_seed(0)
+
+    mean, std = torch.tensor([5., -3.]), torch.tensor([2., 0.5])
+
+    model = MimicVideo(
+        32,
+        dim_video_hidden = 16,
+        action_chunk_len = 4,
+        dim_action = 2,
+        dim_joint_state = 3,
+        depth = 1,
+        heads = 2,
+        dim_head = 16,
+        model_output_clean = False,
+        action_mean_std = torch.stack((mean, std))
+    )
+
+    video_hiddens = torch.randn(4, 6, 16)
+    joint_state = torch.randn(4, 3)
+    noise = torch.randn(4, 4, 2)
+
+    seen = []
+    hook = model.to_action_tokens[0].register_forward_hook(lambda module, inputs, output: seen.append(inputs[0].clone()))
+
+    model.sample(steps = 1, batch_size = 4, noise_latents = noise, joint_state = joint_state, video_hiddens = video_hiddens, disable_progress_bar = True)
+
+    hook.remove()
+
+    assert torch.allclose(seen[0], noise)
+
+    # and the inverse ode maps actions to the latents that sample back to them
+
+    actions = torch.randn(4, 4, 2) * std + mean
+
+    latents = model.action_to_noise_latents(actions, steps = 4, inversion_fixed_point_steps = 20, joint_state = joint_state, video_hiddens = video_hiddens, disable_progress_bar = True)
+    sampled = model.sample(steps = 4, batch_size = 4, noise_latents = latents, joint_state = joint_state, video_hiddens = video_hiddens, disable_progress_bar = True)
+
+    assert torch.allclose(sampled, actions, atol = 1e-3)
+
 def test_flow_dagger():
     from mimic_video.mimic_video import MimicVideo
     from mimic_video.flow_dagger import FlowDagger
