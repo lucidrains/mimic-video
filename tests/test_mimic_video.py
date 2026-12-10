@@ -276,6 +276,45 @@ def test_action_to_noise_latents(action_stats_given):
 
     assert sampled.shape == actions.shape
 
+def test_advantage_ids_dropped_out_for_cfg_while_training():
+    from mimic_video.mimic_video import MimicVideo
+
+    torch.manual_seed(0)
+
+    model = MimicVideo(
+        32,
+        dim_video_hidden = 16,
+        action_chunk_len = 4,
+        dim_action = 2,
+        dim_joint_state = 3,
+        depth = 1,
+        heads = 2,
+        dim_head = 16,
+        num_advantage_ids = 2,
+        advantage_cfg_dropout = 0.25
+    )
+
+    seen = []
+    hook = model.advantage_embed.register_forward_hook(lambda module, inputs, output: seen.append(inputs[0].clone()))
+
+    batch = 4096
+    inputs = dict(actions = torch.randn(batch, 4, 2), joint_state = torch.randn(batch, 3), video_hiddens = torch.randn(batch, 2, 16), advantage_ids = torch.ones(batch, dtype = torch.long))
+
+    model.train()
+    model(**inputs)
+
+    model.eval()
+    model(**inputs)
+
+    hook.remove()
+
+    train_ids, eval_ids = seen
+
+    # about a quarter of the ids become the null id 0 in training, none in eval
+
+    assert abs((train_ids == 0).float().mean().item() - 0.25) < 0.03
+    assert (eval_ids != 0).all()
+
 def test_flow_dagger():
     from mimic_video.mimic_video import MimicVideo
     from mimic_video.flow_dagger import FlowDagger

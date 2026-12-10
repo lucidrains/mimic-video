@@ -970,7 +970,7 @@ class MimicVideo(Module):
         body_id = 0,                    # which embodiment this batch of actions belongs to
         task_ids = None,                # (b)
         advantage_ids = None,           # (b)
-        dropout_advantage_ids = False,
+        dropout_advantage_ids = None,   # defaults to dropping out (advantage_cfg_dropout) while training
         body_cond = None,               # (b de) - external body cond, e.g. GNN embed of URDF
         video = None,                   # (b t c h w)
         audio = None,                   # (b s) | (b c s) - optional audio waveform from minimax h3
