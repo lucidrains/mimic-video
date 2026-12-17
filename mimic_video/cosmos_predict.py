@@ -1,34 +1,41 @@
 from __future__ import annotations
 
-import math
 import os
-os.environ["TOKENIZERS_PARALLELISM"] = "false"
+os.environ['TOKENIZERS_PARALLELISM'] = 'false'
 
 import torch
 import torch.nn.functional as F
-from torch import cat, nn, Tensor, is_tensor, tensor
+from torch import cat, Tensor, tensor
 from torch.nn import Module
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from einops import rearrange, repeat
 import einx
+from einops import rearrange, repeat
 
 from transformers import T5EncoderModel, T5TokenizerFast, T5Config
 
-from torch_einops_utils import shape_with_replace, lens_to_mask, masked_mean
-from torch_einops_utils.shape import size
+from torch_einops_utils import (
+    shape_with_replace,
+    masked_mean,
+    pad_right_at_dim_to,
+    device_dtype,
+    unfreeze
+)
+from torch_einops_utils.shape import shape, size
 
-from mimic_video.utils import exists, default, check_import
-
-# helpers
-
-def cast_tensor(val, device = None):
-    return tensor(val, device = device) if not is_tensor(val) else val
-
-def logit_normal_sample(size, mu = 0.0, sigma = 1.0, device = 'cpu'):
-    z = torch.randn(size, device = device) * sigma + mu
-    return torch.sigmoid(z)
+from mimic_video.utils import (
+    exists,
+    default,
+    check_import,
+    logit_normal_sample,
+    normalize_timestep,
+    resolve_video_frames_mask,
+    apply_fixed_prefix_mask,
+    load_lora_adapter,
+    ensure_lora_model,
+    TINY_T5_CONFIG
+)
 
 # constants
 
@@ -59,15 +66,6 @@ TINY_VAE_CONFIG = dict(
     resolution = 64,
 )
 
-TINY_T5_CONFIG = dict(
-    vocab_size = 32128,
-    d_model = 32,
-    d_kv = 8,
-    d_ff = 64,
-    num_layers = 1,
-    num_heads = 1,
-)
-
 REAL_TRANSFORMER_CONFIG = dict(
     in_channels = 16,
     out_channels = 16,
@@ -77,7 +75,7 @@ REAL_TRANSFORMER_CONFIG = dict(
     text_embed_dim = 1024,
     patch_size = (1, 2, 2),
     max_size = (128, 240, 240),
-    extra_pos_embed_type = "learnable",
+    extra_pos_embed_type = 'learnable',
     concat_padding_mask = False,
 )
 
@@ -98,14 +96,6 @@ REAL_T5_CONFIG = dict(
     d_ff = 2048,
     num_layers = 12,
     num_heads = 16,
-)
-
-DEFAULT_LORA_CONFIG = dict(
-    r = 8,
-    lora_alpha = 16,
-    target_modules = ["to_q", "to_k", "to_v", "to_out.0"],
-    lora_dropout = 0.05,
-    bias = "none",
 )
 
 # main class
@@ -133,9 +123,10 @@ class CosmosPredictWrapper(Module):
         self.hook_handles = []
         self.cached_hidden_states = []
 
-        check_import('diffusers', (0, 32, 0), '`diffusers` must be installed for the Cosmos wrapper - `pip install "diffusers>=0.32"`')
-        check_import('diffusers.models.transformers.transformer_cosmos', None, '`diffusers` must be installed for the Cosmos wrapper - `pip install "diffusers>=0.32"`')
-        check_import('diffusers.models.autoencoders.autoencoder_kl_cosmos', None, '`diffusers` must be installed for the Cosmos wrapper - `pip install "diffusers>=0.32"`')
+        err = '`diffusers` must be installed for the Cosmos wrapper - `pip install "diffusers>=0.32"`'
+        check_import('diffusers', (0, 32, 0), err)
+        check_import('diffusers.models.transformers.transformer_cosmos', None, err)
+        check_import('diffusers.models.autoencoders.autoencoder_kl_cosmos', None, err)
 
         if random_weights:
             self._init_random_weights(tiny = tiny)
@@ -154,16 +145,15 @@ class CosmosPredictWrapper(Module):
         self.train_fixed_video_prefix = train_fixed_video_prefix
         self.train_fixed_video_prefix_max_delay = train_fixed_video_prefix_max_delay
 
-        # latents mean and std initialization
-        if  random_weights:
-            self.latents_mean = torch.zeros(1, self.vae_latent_channels, 1, 1, 1)
-            self.latents_std = torch.ones(1, self.vae_latent_channels, 1, 1, 1)
+        if random_weights:
+            latents_mean = torch.zeros(1, self.vae_latent_channels, 1, 1, 1)
+            latents_std = torch.ones(1, self.vae_latent_channels, 1, 1, 1)
         else:
-            mean_list = self.vae.config.latents_mean[:self.vae_latent_channels]
-            std_list = self.vae.config.latents_std[:self.vae_latent_channels]
+            latents_mean = rearrange(tensor(self.vae.config.latents_mean[:self.vae_latent_channels]), 'c -> 1 c 1 1 1')
+            latents_std = rearrange(tensor(self.vae.config.latents_std[:self.vae_latent_channels]), 'c -> 1 c 1 1 1')
 
-            self.latents_mean = rearrange(torch.tensor(mean_list), 'c -> 1 c 1 1 1')
-            self.latents_std = rearrange(torch.tensor(std_list), 'c -> 1 c 1 1 1')
+        self.register_buffer('latents_mean', latents_mean, persistent = False)
+        self.register_buffer('latents_std', latents_std, persistent = False)
 
         self._register_hook()
 
@@ -173,8 +163,13 @@ class CosmosPredictWrapper(Module):
 
     def _init_pretrained(self, model_name: str):
         from diffusers import CosmosVideoToWorldPipeline
+
         pipeline = CosmosVideoToWorldPipeline.from_pretrained(model_name)
-        self.vae, self.transformer, self.text_encoder, self.tokenizer = pipeline.vae, pipeline.transformer, pipeline.text_encoder, pipeline.tokenizer
+        self.vae = pipeline.vae
+        self.transformer = pipeline.transformer
+        self.text_encoder = pipeline.text_encoder
+        self.tokenizer = pipeline.tokenizer
+
         self.vae_temporal_compression_ratio = self.vae.config.temporal_compression_ratio
         self.vae_spatial_compression_ratio = self.vae.config.spatial_compression_ratio
         self.vae_latent_channels = self.vae.config.latent_channels
@@ -186,14 +181,14 @@ class CosmosPredictWrapper(Module):
 
         config_t = TINY_TRANSFORMER_CONFIG if tiny else REAL_TRANSFORMER_CONFIG
         config_v = TINY_VAE_CONFIG if tiny else REAL_VAE_CONFIG
-        config_5 = TINY_T5_CONFIG if tiny else REAL_T5_CONFIG
+        config_t5 = TINY_T5_CONFIG if tiny else REAL_T5_CONFIG
 
-        num_layers = max(28 if not tiny else 2, *[layer + 1 for layer in self.extract_layers])
+        num_layers = max(2 if tiny else 28, *(layer + 1 for layer in self.extract_layers))
 
         self.transformer = CosmosTransformer3DModel(num_layers = num_layers, **config_t)
         self.vae = AutoencoderKLCosmos(**config_v)
-        self.text_encoder = T5EncoderModel(T5Config(**config_5))
-        self.tokenizer = T5TokenizerFast.from_pretrained("google-t5/t5-small")
+        self.text_encoder = T5EncoderModel(T5Config(**config_t5))
+        self.tokenizer = T5TokenizerFast.from_pretrained('google-t5/t5-small')
 
         self.vae_temporal_compression_ratio = config_v['temporal_compression_ratio']
         self.vae_spatial_compression_ratio = config_v['spatial_compression_ratio']
@@ -202,14 +197,38 @@ class CosmosPredictWrapper(Module):
     def _register_hook(self):
         for layer_index in self.extract_layers:
             target = self.transformer.transformer_blocks[layer_index]
-            self.hook_handles.append(target.register_forward_hook(lambda m, i, o: self.cached_hidden_states.append(o.detach().cpu())))
+            self.hook_handles.append(
+                target.register_forward_hook(lambda _m, _i, out: self.cached_hidden_states.append(out.detach().cpu()))
+            )
 
     def load_lora(self, lora_path: str):
-        from peft import PeftModel
-        if isinstance(self.transformer, PeftModel):
-            self.transformer.load_adapter(lora_path, adapter_name = "default")
+        self.transformer = load_lora_adapter(self.transformer, lora_path)
+
+    def encode_latents(self, videos: Tensor, device = None) -> Tensor:
+        device = default(device, self.device)
+        videos = rearrange(self.normalize(videos), 'b t c h w -> b c t h w').to(device)
+        latents = self.vae.encode(videos).latent_dist.sample()
+        return (latents - self.latents_mean.to(latents)) / self.latents_std.to(latents)
+
+    def encode_text(self, prompts = None, prompt_token_ids = None, batch: int = 1, device = None) -> Tensor:
+        device = default(device, self.device)
+
+        if exists(prompt_token_ids):
+            text_inputs = dict(input_ids = prompt_token_ids.to(device))
         else:
-            self.transformer = PeftModel.from_pretrained(self.transformer, lora_path)
+            if isinstance(prompts, str):
+                prompts = [prompts] * batch
+
+            text_inputs = self.tokenizer(
+                default(prompts, [''] * batch),
+                return_tensors = 'pt',
+                padding = True,
+                truncation = True,
+                max_length = 512
+            ).to(device)
+
+        encoder_states = self.text_encoder(**text_inputs)
+        return getattr(encoder_states, 'last_hidden_state', encoder_states)
 
     @torch.no_grad()
     def sample_flow_trajectory(
@@ -220,63 +239,51 @@ class CosmosPredictWrapper(Module):
         steps: int = 10,
         num_prefix_frames: int = 0
     ) -> None:
+        batch_size, total_frames = shape(latents, 'b c f ... -> b f')
 
-        batch_size, _, total_frames, _, _ = latents.shape
-
-        def get_dense_time(t_value):
-            ts = torch.zeros(
-                (batch_size, 1, total_frames, 1, 1),
-                device=self.device,
-                dtype=latents.dtype
-            )
+        def make_dense_time(t_value):
+            ts = torch.zeros((batch_size, 1, total_frames, 1, 1), **device_dtype(latents, device = self.device))
             ts[:, :, num_prefix_frames:] = t_value
             return ts
 
         if target_tau >= 1.0 - 1e-4:
-            ts = get_dense_time(999)
             self.cached_hidden_states.clear()
             self.transformer(
-                hidden_states=latents,
-                encoder_hidden_states=encoder_states,
-                timestep=ts,
-                return_dict=False
+                hidden_states = latents,
+                encoder_hidden_states = encoder_states,
+                timestep = make_dense_time(999),
+                return_dict = False
             )
             return
 
-        # ODE solver
-        timesteps = torch.linspace(1.0, target_tau, steps + 1, device=self.device)
+        # euler ode solve over future latents only
+
+        timesteps = torch.linspace(1.0, target_tau, steps + 1, device = self.device)
         curr_latents = latents.clone()
 
-        for i in range(steps):
-            t_curr = timesteps[i]
-            t_next = timesteps[i+1]
+        for t_curr, t_next in zip(timesteps[:-1], timesteps[1:]):
             dt = t_next - t_curr
-
-            ts = get_dense_time(t_curr)
 
             self.cached_hidden_states.clear()
 
             velocity = self.transformer(
-                hidden_states=curr_latents,
-                encoder_hidden_states=encoder_states,
-                timestep=ts * 1000,
-                return_dict=False
+                hidden_states = curr_latents,
+                encoder_hidden_states = encoder_states,
+                timestep = make_dense_time(t_curr) * 1000,
+                return_dict = False
             )[0]
 
-            # update future latents only
-            vel_future = velocity[:, :, num_prefix_frames:]
-            curr_latents[:, :, num_prefix_frames:] += vel_future * dt
+            curr_latents[:, :, num_prefix_frames:] += velocity[:, :, num_prefix_frames:] * dt
 
-        #  Final pass to get hidden states at target_tau
+        # final pass at target_tau to extract hidden states
+
         self.cached_hidden_states.clear()
 
-        final_ts = get_dense_time(target_tau)
-
         self.transformer(
-            hidden_states=curr_latents,
-            encoder_hidden_states=encoder_states,
-            timestep=final_ts * 1000,
-            return_dict=False
+            hidden_states = curr_latents,
+            encoder_hidden_states = encoder_states,
+            timestep = make_dense_time(target_tau) * 1000,
+            return_dict = False
         )
 
     def forward(
@@ -285,91 +292,41 @@ class CosmosPredictWrapper(Module):
         prompts: str | list[str] | None = None,
         prompt_token_ids: Tensor | None = None,
         timestep: float | Tensor | None = None,
-        predict_num_future_latents = 0, # number of future frames to predict at inference - presumably the given video will be fixed at T = 0, with the future predicted frames at T = 1
+        predict_num_future_latents = 0, # future frames to predict at inference (prefix fixed at T = 0, future at T = 1)
         video_flow_target_tau: float = 1.0,
         inference_steps: int = 10,
-        video_frames_mask = None, # (b, f) | (f,) bool - latent video frames the action tower attends to - kept clean during training, everything else denoised
-        context_frames = 0 # shorthand for the leading `context_frames` frames (in pixels)
+        video_frames_mask = None,       # (b, f) | (f,) bool - latent frames attended to by the action tower (kept clean during training)
+        context_frames = 0              # shorthand for the leading `context_frames` frames (in pixels)
     ) -> Tensor | list[Tensor]:
-
         batch = size(videos, '[b] ...')
-        videos = self.normalize(videos)
-
-        if isinstance(prompts, str): prompts = [prompts] * batch
-
         self.cached_hidden_states.clear()
 
-        videos = rearrange(videos, 'b t c h w -> b c t h w').to(self.device)
-
-        if exists(prompt_token_ids):
-            text_inputs = dict(input_ids = prompt_token_ids.to(self.device))
-        else:
-            text_inputs = self.tokenizer(default(prompts, [""] * batch), return_tensors = "pt", padding = True, truncation = True, max_length = 512).to(self.device)
-
-        encoder_states = self.text_encoder(**text_inputs)
-        if hasattr(encoder_states, 'last_hidden_state'):
-            encoder_states = encoder_states.last_hidden_state
-
-        latents = self.vae.encode(videos).latent_dist.sample()
-
-        latents = (latents - self.latents_mean.to(latents.device)) / self.latents_std.to(latents.device)
-
+        encoder_states = self.encode_text(prompts, prompt_token_ids, batch = batch)
+        latents = self.encode_latents(videos)
         num_latent_frames = size(latents, 'b c [f] ...')
 
-        if context_frames > 0:
-            assert not exists(video_frames_mask), 'give either `context_frames` or `video_frames_mask`, not both'
+        video_frames_mask = resolve_video_frames_mask(
+            batch,
+            num_latent_frames,
+            self.vae_temporal_compression_ratio,
+            context_frames = context_frames,
+            video_frames_mask = video_frames_mask,
+            device = self.device
+        )
 
-            context_latent_frames = math.ceil(context_frames / self.vae_temporal_compression_ratio)
-            video_frames_mask = lens_to_mask(tensor([context_latent_frames]), num_latent_frames)
-            video_frames_mask = repeat(video_frames_mask, '1 f -> b f', b = batch)
-
-        if exists(video_frames_mask):
-            if video_frames_mask.ndim == 1:
-                video_frames_mask = repeat(video_frames_mask, 'f -> b f', b = batch)
-
-            video_frames_mask = video_frames_mask.to(self.device)
-
-            assert video_frames_mask.shape == (batch, num_latent_frames), f'`video_frames_mask` must be of shape (batch, {num_latent_frames}) or ({num_latent_frames},)'
-
-        # handle the video denoising times
-
-        if exists(timestep):
-            timestep = cast_tensor(timestep, device = self.device)
-
-            if timestep.ndim == 0:
-                timestep = rearrange(timestep, '-> 1')
-
-            num_timesteps = size(timestep, '[b] ...')
-
-            if num_timesteps != batch:
-                timestep = repeat(timestep, '1 -> b', b = batch)
-
-        # use the `predict_num_future_latents` to differentiate between training, where MimicVideo is exposed to varying times for video denoising
-        # vs inference where the prefix is fixed at T = 1 and some future number of latents T = 0 done for one step
+        # `predict_num_future_latents > 0` differentiates inference from training
 
         is_inference = predict_num_future_latents > 0
 
         if not is_inference:
-            timestep = default(timestep, tensor(0., device = self.device))
-
-            if timestep.ndim == 0:
-                timestep = repeat(timestep, '-> b', b = batch)
-
+            timestep = normalize_timestep(timestep, batch, self.device)
             noise = torch.randn_like(latents)
-
             padded_timestep = repeat(timestep, 'b -> b 1 f 1 1', f = num_latent_frames)
 
+            # train-time fixed video prefixing (analogous to train-time RTC - https://arxiv.org/abs/2512.05964)
 
-            # train time fixed video prefixing logic - same as train time RTC from Black et al. https://arxiv.org/abs/2512.05964
-            # although it is similar (fixed video prefix), it isn't exactly "real time chunking" as in actions
-            # researchers are invited to test this
-
-            if not is_inference and self.training and self.train_fixed_video_prefix:
-                rand_prefix_len = torch.randint(0, self.train_fixed_video_prefix_max_delay, (batch,), device = self.device)
-                fixed_prefix_mask = lens_to_mask(rand_prefix_len, num_latent_frames)
-
-                fixed_prefix_mask = rearrange(fixed_prefix_mask, 'b f -> b 1 f 1 1')
-                padded_timestep = einx.where('b 1 f 1 1, , b 1 f 1 1 -> b 1 f 1 1', fixed_prefix_mask, 0., padded_timestep)
+            if self.training and self.train_fixed_video_prefix:
+                padded_timestep, _ = apply_fixed_prefix_mask(padded_timestep, self.train_fixed_video_prefix_max_delay)
 
             if exists(video_frames_mask):
                 frame_mask = rearrange(video_frames_mask, 'b f -> b 1 f 1 1')
@@ -383,32 +340,26 @@ class CosmosPredictWrapper(Module):
                 timestep = padded_timestep * 1000,
                 return_dict = False
             )
-
         else:
-            # conditioning on time=0 for prefix (clean), and time=999 for future (noise)
-
-            num_prefix_frames = size(latents, 'b c [f] ...')
-
             pred_shape = shape_with_replace(latents, {2: predict_num_future_latents})
-            future_noise = torch.randn(pred_shape, device = latents.device)
-
-            starting_latents = cat((latents, future_noise), dim = 2)
+            starting_latents = cat((latents, torch.randn(pred_shape, device = latents.device)), dim = 2)
 
             self.sample_flow_trajectory(
                 latents = starting_latents,
                 encoder_states = encoder_states,
                 target_tau = video_flow_target_tau,
                 steps = inference_steps,
-                num_prefix_frames = num_prefix_frames
+                num_prefix_frames = num_latent_frames
             )
 
         hiddens = self.cached_hidden_states[:len(self.extract_layers)]
+        out = hiddens if self.return_list else hiddens[0]
 
         if exists(video_frames_mask):
             context_mask = self.get_context_mask(hiddens[0], latents, video_frames_mask)
-            return (hiddens, context_mask) if self.return_list else (hiddens[0], context_mask)
+            return out, context_mask
 
-        return hiddens if self.return_list else hiddens[0]
+        return out
 
     def get_context_mask(
         self,
@@ -416,27 +367,19 @@ class CosmosPredictWrapper(Module):
         latents: Tensor,
         video_frames_mask: Tensor
     ) -> Tensor:
-        batch, seq_len, _ = hidden.shape
-        _, _, _, latent_height, latent_width = latents.shape
+        seq_len = size(hidden, 'b [n] d')
+        latent_height, latent_width = shape(latents, 'b c f h w -> h w')
 
         p_h, p_w = self.transformer.config.patch_size[1], self.transformer.config.patch_size[2]
         rows_per_frame = (latent_height // p_h) * (latent_width // p_w)
 
         context_mask = repeat(video_frames_mask, 'b f -> b (f r)', r = rows_per_frame)
-
-        num_attended_rows = size(context_mask, '... [n]')
-        device = context_mask.device
-
-        if num_attended_rows < seq_len: # future frames appended at inference, masked out
-            num_future_rows = seq_len - num_attended_rows
-            context_mask = cat((context_mask, torch.zeros(batch, num_future_rows, dtype = torch.bool, device = device)), dim = -1)
-
-        return context_mask
+        return pad_right_at_dim_to(context_mask, seq_len, dim = -1, value = False) # mask out appended future frames at inference
 
     def finetune(
         self,
         dataset,
-        save_path: str = "cosmos-lora-adapter",
+        save_path: str = 'cosmos-lora-adapter',
         batch_size: int = 1,
         lr: float = 1e-4,
         epochs: int = 1,
@@ -447,7 +390,6 @@ class CosmosPredictWrapper(Module):
         unfreeze_transformer: bool = False,
         train_fixed_video_prefix_max_delay: int = 0
     ):
-        from peft import LoraConfig, get_peft_model, PeftModel
         from accelerate import Accelerator
 
         if not exists(accelerator):
@@ -455,14 +397,11 @@ class CosmosPredictWrapper(Module):
 
         device = accelerator.device
 
-        if not isinstance(self.transformer, PeftModel):
-            lora_config = default(lora_config, DEFAULT_LORA_CONFIG)
-            if isinstance(lora_config, dict): lora_config = LoraConfig(**lora_config)
-            self.transformer = get_peft_model(self.transformer, lora_config)
-
+        self.transformer = ensure_lora_model(self.transformer, lora_config)
         self.transformer.train()
+
         if unfreeze_transformer:
-            for p in self.transformer.parameters(): p.requires_grad = True
+            unfreeze(self.transformer)
 
         dataloader = DataLoader(dataset, batch_size = batch_size, shuffle = True)
         optimizer = torch.optim.AdamW(self.transformer.parameters(), lr = lr)
@@ -472,68 +411,53 @@ class CosmosPredictWrapper(Module):
         )
 
         for epoch in range(epochs):
-            pbar = tqdm(dataloader, desc = f"Epoch {epoch}", disable = not accelerator.is_local_main_process)
+            pbar = tqdm(dataloader, desc = f'Epoch {epoch}', disable = not accelerator.is_local_main_process)
+
             for videos, texts in pbar:
-                # clear the hook cache - the transformer forward hooks would otherwise accumulate hidden states across batches
                 self.cached_hidden_states.clear()
 
                 batch = size(videos, '[b] ...')
-                videos = self.normalize(videos)
-                videos = rearrange(videos, 'b t c h w -> b c t h w').to(device)
 
                 with torch.no_grad():
-                    latents = self.vae.encode(videos).latent_dist.sample()
-                    latents = (latents - self.latents_mean.to(latents.device)) / self.latents_std.to(latents.device)
+                    latents = self.encode_latents(videos, device = device)
+
                     if isinstance(texts, (list, tuple)) and isinstance(texts[0], str):
-                        text_inputs = self.tokenizer(texts, return_tensors = "pt", padding = True, truncation = True, max_length = 512).to(device)
-                        encoder_states = self.text_encoder(**text_inputs).last_hidden_state
+                        encoder_states = self.encode_text(prompts = list(texts), batch = batch, device = device)
                     else:
-                        encoder_states = self.text_encoder(texts.to(device)).last_hidden_state
+                        encoder_states = self.encode_text(prompt_token_ids = texts, batch = batch, device = device)
 
                 ts = logit_normal_sample((batch,), mu = mu, sigma = sigma, device = device)
-
-                # noise and flow matching logic
-
                 noise = torch.randn_like(latents)
 
                 frames = size(latents, 'b c [f] ...')
                 padded_ts = repeat(ts, 'b -> b 1 f 1 1', f = frames)
-
-                noisy_latents = torch.lerp(latents, noise, padded_ts)
-
-                flow_target = noise - latents
-
-                # handle train time fixed video prefixing - same as train time RTC from Black et al. https://arxiv.org/abs/2512.05964
-                # although it is similar (fixed video prefix), it isn't exactly "real time chunking" as in actions
-                # researchers are invited to test this
-
-                fixed_prefix_loss_mask = None
+                loss_mask = None
 
                 if train_fixed_video_prefix_max_delay > 0:
-                    rand_prefix_len = torch.randint(0, train_fixed_video_prefix_max_delay, (batch,), device = device)
-                    fixed_prefix_mask = lens_to_mask(rand_prefix_len, frames)
+                    padded_ts, prefix_mask = apply_fixed_prefix_mask(padded_ts, train_fixed_video_prefix_max_delay)
+                    loss_mask = ~prefix_mask
 
-                    fixed_prefix_mask = rearrange(fixed_prefix_mask, 'b f -> b 1 f 1 1')
-                    padded_ts = einx.where('b 1 f 1 1, , b 1 f 1 1 -> b 1 f 1 1', fixed_prefix_mask, 0., padded_ts)
-                    noisy_latents = torch.lerp(latents, noise, padded_ts)
+                noisy_latents = torch.lerp(latents, noise, padded_ts)
+                flow_target = noise - latents
 
-                    fixed_prefix_loss_mask = ~fixed_prefix_mask
-
-                pred = self.transformer(hidden_states = noisy_latents, encoder_hidden_states = encoder_states, timestep = padded_ts * 1000, return_dict = False)[0]
+                pred = self.transformer(
+                    hidden_states = noisy_latents,
+                    encoder_hidden_states = encoder_states,
+                    timestep = padded_ts * 1000,
+                    return_dict = False
+                )[0]
 
                 loss = F.mse_loss(pred, flow_target, reduction = 'none')
-
-                if exists(fixed_prefix_loss_mask):
-                    fixed_prefix_loss_mask = fixed_prefix_loss_mask.broadcast_to(loss.shape)
-
-                loss = masked_mean(loss, fixed_prefix_loss_mask)
+                loss = masked_mean(loss, loss_mask)
 
                 accelerator.backward(loss)
                 optimizer.step()
                 optimizer.zero_grad()
+
                 pbar.set_postfix(loss = loss.item())
 
         accelerator.wait_for_everyone()
+
         if accelerator.is_main_process:
             accelerator.unwrap_model(self.transformer).save_pretrained(save_path)
 

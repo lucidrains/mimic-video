@@ -1035,3 +1035,291 @@ def test_minimax_h3_lora_e2e():
 
     if os.path.exists(save_path):
         shutil.rmtree(save_path)
+
+
+def test_e2e_value_expert_and_qgf():
+    from mimic_video import MimicVideo, CosmosPredictWrapper
+
+    video_wrapper = CosmosPredictWrapper(
+        extract_layer = 1,
+        random_weights = True,
+        tiny = True
+    )
+
+    model = MimicVideo(
+        256,
+        video_wrapper,
+        depth = 2,
+        has_value_expert = True
+    )
+
+    video = torch.rand(2, 5, 3, 16, 16)
+    joint_state = torch.randn(2, 32)
+    actions = torch.randn(2, 32, 20)
+    returns = torch.tensor([0., -1.])
+
+    prompts = [
+        'put the package on the conveyer belt',
+        'pass the butter'
+    ]
+
+    # joint flow + MoT value / q training with on-the-fly quantile conditioning
+
+    loss = model(
+        prompts = prompts,
+        video = video,
+        actions = actions,
+        joint_state = joint_state,
+        returns = returns
+    )
+
+    loss.backward()
+
+    # value and q losses are independently optional
+
+    v_only_loss = model(
+        prompts = prompts,
+        video = video,
+        joint_state = joint_state,
+        returns = returns,
+        return_flow_loss = False,
+        return_q_loss = False
+    )
+
+    v_only_loss.backward()
+
+    q_only_loss = model(
+        prompts = prompts,
+        video = video,
+        actions = actions,
+        joint_state = joint_state,
+        returns = returns,
+        return_flow_loss = False,
+        return_value_loss = False
+    )
+
+    q_only_loss.backward()
+
+    # test-time Q-guided flow sampling
+
+    sampled_actions = model.sample(
+        prompts = 'peel the orange',
+        video = video[:1],
+        joint_state = joint_state[:1],
+        steps = 2,
+        advantage_quantiles = 0.9,
+        qgf_scale = 0.05
+    )
+
+    assert sampled_actions.shape == (1, 32, 20)
+
+def test_value_expert_and_qgf(monkeypatch):
+    from mimic_video import MimicVideo
+
+    torch.manual_seed(42)
+
+    config = dict(
+        dim = 32,
+        dim_video_hidden = 16,
+        action_chunk_len = 2,
+        dim_action = 2,
+        dim_joint_state = 4,
+        depth = 2,
+        dim_head = 8,
+        heads = 4,
+        attention_residual_heads = 2,
+        attention_residual_dim_head = 8,
+        proprio_mask_prob = 0.,
+        advantage_dropout_prob = 0.2,
+        model_output_clean = False,
+        sample_time_fn = lambda t: 1. - torch.sqrt(0.999 - t)
+    )
+
+    model = MimicVideo(
+        **config,
+        has_value_expert = True,
+        dim_value_expert = 24,
+        value_expert_kwargs = dict(num_bins = 11)
+    )
+
+    plain = MimicVideo(**config, advantage_cond = True)
+    plain.load_state_dict(model.state_dict(), strict = False)
+
+    assert plain.value_expert is None
+
+    video_hiddens = torch.randn(2, 6, 16)
+    context_mask = torch.tensor([
+        [True, True, True, True, True, True],
+        [True, True, True, True, False, False]
+    ])
+    joint_state = torch.randn(2, 4)
+    actions = torch.randn(2, 2, 2)
+    other_actions = torch.randn(2, 2, 2) * 5. + 3.
+
+    ctx = dict(
+        video_hiddens = video_hiddens,
+        context_mask = context_mask,
+        joint_state = joint_state
+    )
+
+    # strict v / q segment mask isolation and action-flow parity
+
+    model.eval()
+    plain.eval()
+
+    with torch.no_grad():
+        v_only = model.forward_value_expert(**ctx)
+        q_only = model.forward_value_expert(**ctx, actions = actions, compute_v = False)
+        vq_1 = model.forward_value_expert(**ctx, actions = actions)
+        vq_2 = model.forward_value_expert(**ctx, actions = other_actions)
+
+        assert v_only.q is None and v_only.quantile is None
+        assert q_only.v is None and q_only.quantile is None
+        assert torch.allclose(v_only.v_logits, vq_1.v_logits, atol = 1e-5)
+        assert torch.allclose(vq_1.v_logits, vq_2.v_logits, atol = 1e-5)
+        assert torch.allclose(q_only.q_logits, vq_1.q_logits, atol = 1e-5)
+        assert not torch.allclose(vq_1.q_logits, vq_2.q_logits, atol = 1e-4)
+
+        shared = dict(
+            **ctx,
+            actions = actions,
+            noise_latents = torch.randn_like(actions),
+            advantage_quantiles = torch.tensor([0.2, 0.9]),
+            return_intermediates = True
+        )
+
+        torch.manual_seed(7)
+        _, inter_ve = model(**shared, returns = torch.tensor([-0.2, -0.8]))
+
+        torch.manual_seed(7)
+        _, inter_plain = plain(**shared)
+
+        assert torch.allclose(inter_ve.losses.flow, inter_plain.losses.flow, atol = 1e-5)
+
+        # value expert without advantage conditioning matches plain MimicVideo identically
+
+        base = MimicVideo(**config).eval()
+        ve_only = MimicVideo(**config, has_value_expert = True, advantage_cond = False, dim_value_expert = 24, value_expert_kwargs = dict(num_bins = 11)).eval()
+        ve_only.load_state_dict(base.state_dict(), strict = False)
+
+        noise_eval = torch.randn_like(actions)
+        assert torch.allclose(
+            base.sample(**ctx, steps = 3, noise_latents = noise_eval, disable_progress_bar = True),
+            ve_only.sample(**ctx, steps = 3, noise_latents = noise_eval, disable_progress_bar = True),
+            atol = 1e-6
+        )
+
+    # strict one-way gradient isolation:
+    # state & action tokens never attend to v or q; v never sees actions or q; q never sees v
+
+    model.train()
+
+    captured = {}
+    hook = model.value_expert.final_norm.register_forward_hook(lambda _m, _i, out: captured.update(tokens = out))
+
+    actions_req = actions.clone().requires_grad_()
+    out = model.forward_value_expert(**ctx, actions = actions_req)
+    hook.remove()
+
+    state_and_action_embeds = captured['tokens'][:, :-2]
+    vq_params = (model.value_expert.v_token, model.value_expert.q_token)
+
+    sa_grads = torch.autograd.grad(state_and_action_embeds.square().sum(), vq_params, allow_unused = True, retain_graph = True)
+    v_grads = torch.autograd.grad(out.v_logits.square().sum(), (actions_req, model.value_expert.q_token), allow_unused = True, retain_graph = True)
+    q_grads = torch.autograd.grad(out.q_logits.square().sum(), (actions_req, model.value_expert.v_token), allow_unused = True)
+
+    assert all(g is None or g.abs().max() == 0. for g in (*sa_grads, *v_grads, q_grads[1]))
+    assert q_grads[0].abs().sum() > 0.
+
+    # value expert is skipped when unused and stays frozen for on-the-fly quantiles
+
+    def fail_if_called(*_, **__):
+        raise AssertionError('value expert should not run')
+
+    with monkeypatch.context() as m:
+        m.setattr(model.value_expert, 'forward', fail_if_called)
+
+        model(**ctx, actions = actions, advantage_quantiles = 0.5)
+        model.sample(**ctx, steps = 2, advantage_quantiles = 0.9, cond_scale = 1.5, disable_progress_bar = True)
+
+    model.zero_grad()
+
+    loss = model(**ctx, actions = actions)
+    loss.backward()
+
+    assert all(p.grad is None for p in model.value_expert.parameters())
+
+    # bimodal training verifying learned Q > V, quantile steering, and QGF
+
+    optim = torch.optim.AdamW(model.parameters(), lr = 5e-3)
+
+    batch_size = 16
+    half = batch_size // 2
+
+    train_vh = video_hiddens[:1].expand(batch_size, -1, -1)
+    train_js = joint_state[:1].expand(batch_size, -1)
+
+    train_actions = torch.cat((
+        torch.ones((half, 2, 2)),
+        -torch.ones((half, 2, 2))
+    ))
+
+    train_returns = torch.cat((
+        torch.zeros(half),
+        -torch.ones(half)
+    ))
+
+    for _ in range(250):
+        optim.zero_grad()
+
+        loss = model(
+            video_hiddens = train_vh,
+            joint_state = train_js,
+            actions = train_actions,
+            returns = train_returns,
+            knowledge_insulate = True
+        )
+
+        loss.backward()
+        optim.step()
+
+    model.eval()
+
+    with torch.no_grad():
+        eval_actions = torch.cat((
+            torch.ones((1, 2, 2)),
+            -torch.ones((1, 2, 2))
+        ))
+
+        val = model.forward_value_expert(
+            video_hiddens = train_vh[:2],
+            joint_state = train_js[:2],
+            actions = eval_actions
+        )
+
+        assert val.q[0] > val.v[0] > val.q[1]
+        assert val.quantile[0] > 0.85
+        assert val.quantile[1] < 0.6
+
+        torch.manual_seed(99)
+        noise = torch.randn(batch_size, 2, 2)
+
+        sample_kwargs = dict(
+            video_hiddens = train_vh,
+            joint_state = train_js,
+            steps = 6,
+            noise_latents = noise,
+            disable_progress_bar = True
+        )
+
+        bc = model.sample(**sample_kwargs, advantage_quantiles = 0.0)
+        opt = model.sample(**sample_kwargs, advantage_quantiles = 0.9)
+        qgf = model.sample(**sample_kwargs, advantage_quantiles = 0.0, qgf_scale = 5.)
+
+        q_bc = model.forward_value_expert(video_hiddens = train_vh, joint_state = train_js, actions = bc).q.mean()
+        q_qgf = model.forward_value_expert(video_hiddens = train_vh, joint_state = train_js, actions = qgf).q.mean()
+
+        assert opt.mean() > bc.mean() + 0.3
+        assert opt.mean() > 0.5
+        assert qgf.mean() > bc.mean()
+        assert q_qgf > q_bc

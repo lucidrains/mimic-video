@@ -73,6 +73,15 @@ actions = model.sample(
 assert actions.shape == (1, 32, 20)
 ```
 
+With `has_value_expert = True`, [π₁](https://www.pi.website/blog/pi1)-style MoT value / Q prediction, continuous quantile advantage conditioning, and test-time [QGF](https://arxiv.org/abs/2606.11087) take two lines:
+
+```python
+model = MimicVideo(512, video_wrapper, has_value_expert = True)
+
+loss = model(prompts = 'pass the butter', video = video[:1], actions = actions[:1], joint_state = joint_state[:1], returns = torch.tensor([0.]))
+sampled_actions = model.sample(prompts = 'pass the butter', video = video[:1], joint_state = joint_state[:1], advantage_quantiles = 0.9, qgf_scale = 0.05)
+```
+
 You can also swap out the video backbone for [MiniMax H3](https://huggingface.co/MiniMaxAI/MiniMax-H3):
 
 ```shell
@@ -152,6 +161,14 @@ for batch in dataset.get_dataloader(batch_size = 1):
     optimizer.zero_grad()
     loss.backward()
     optimizer.step()
+```
+
+## Toy validation
+
+To validate MoT value / Q learning, continuous quantile conditioning, and test-time QGF on a self-contained 2D visual reaching environment (runs in ~4 minutes on CPU, zero extra dependencies):
+
+```shell
+$ python train_advantage_conditioned_flow.py
 ```
 
 ## Contributing
@@ -354,5 +371,26 @@ That's it
     booktitle = {Proceedings of the 10th Conference on Robot Learning},
     year    = {2026},
     url     = {https://arxiv.org/abs/2607.08877},
+}
+```
+
+```bibtex
+@misc{physicalintelligence2026pi1,
+    title   = {$\pi_1$: Action-native pre-training for long-horizon reasoning and dexterous control},
+    author  = {Physical Intelligence},
+    year    = {2026},
+    url     = {https://www.pi.website/blog/pi1},
+}
+```
+
+```bibtex
+@misc{zhou2026qgf,
+    title   = {Test-Time Gradient Guidance of Flow Policies in Reinforcement Learning},
+    author  = {Zhiyuan Zhou and Andy Peng and Charles Xu and Qiyang Li and Jost Tobias Springenberg and Kevin Frans and Sergey Levine},
+    year    = {2026},
+    eprint  = {2606.11087},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url     = {https://arxiv.org/abs/2606.11087},
 }
 ```

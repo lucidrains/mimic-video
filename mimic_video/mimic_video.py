@@ -1,15 +1,18 @@
 from __future__ import annotations
+import math
+from contextlib import nullcontext
 from functools import partial
 from collections import namedtuple
 
 import torch
 from torch import nn, cat, stack, is_tensor, tensor, Tensor
+from torch.autograd import grad as torch_grad
 from torch.nn import Module, ModuleList, Linear, GRU
 
 import torch.nn.functional as F
 
 import einx
-from einops import einsum, rearrange, repeat, reduce
+from einops import einsum, rearrange, repeat
 from einops.layers.torch import Rearrange, Reduce
 
 from x_mlps_pytorch import create_mlp
@@ -19,18 +22,30 @@ from x_transformers.continuous_autoencoder import ContinuousTransformerAutoencod
 from tqdm import tqdm
 
 from torch_einops_utils import (
+    cast_tensor,
+    clamp,
+    device_dtype,
+    exclusive_cumsum,
+    freeze,
+    frozen,
     lens_to_mask,
     pad_right_ndim_to,
     align_dims_left,
-    pad_at_dim,
+    pad_left_at_dim,
+    shift_right,
     pack_with_inverse,
     masked_mean,
     batched_index_select,
     tree_map_tensor,
-    temp_eval
+    tree_map_detach,
+    temp_eval,
+    uniform,
+    uniform_like,
+    softmax,
+    soft_target_cross_entropy
 )
 
-from torch_einops_utils.shape import shape, size
+from torch_einops_utils.shape import shape, size, assert_shape
 
 # ein notation
 
@@ -73,9 +88,6 @@ def eval_no_grad(fn):
 
 # tensor function
 
-def cast_tensor(val, device = None):
-    return tensor(val, device = device) if not is_tensor(val) else val
-
 def max_neg_value(t):
     return -torch.finfo(t.dtype).max
 
@@ -87,8 +99,7 @@ def l2norm(t, eps = 1e-10):
 
 def shift_feature_dim(t):
     x, x_shift = t.chunk(2, dim = -1)
-    x_shift = pad_at_dim(x_shift, (1, -1), dim = 1)
-    return cat((x, x_shift), dim = -1)
+    return cat((x, shift_right(x_shift, dim = 1)), dim = -1)
 
 # action normalization
 
@@ -114,6 +125,22 @@ class Normalizer(Module):
         mean, std = self.mean, self.std
         return (t * std) + mean
 
+def build_normalizers(mean_std, num_embodiments):
+    if not exists(mean_std):
+        return None
+
+    if is_tensor(mean_std):
+        mean_std = [mean_std]
+
+    assert len(mean_std) == num_embodiments, 'must be one (mean, std) pair per embodiment'
+
+    return ModuleList([Normalizer(*m) for m in mean_std])
+
+def maybe_normalize(normalizers, t, body_id):
+    if not exists(normalizers) or not exists(t):
+        return t
+    return normalizers[body_id].normalize(t)
+
 # time
 
 # pi0 samples the flow matching timestep from a beta distribution, truncated above 0.999 - https://arxiv.org/abs/2410.24164
@@ -125,9 +152,7 @@ def default_sample_time_fn(time, s = 0.999):
 def sample_flow_times(batch_size, s = 0.999, device = None):
     # truncated draw for the sqrt schedule above, so times are at most 0.999 and never nan
 
-    time = torch.rand(batch_size, device = device)
-    time = (s - s ** 2) + time * s ** 2
-    return time
+    return uniform((batch_size,), s - s ** 2, s, device = device)
 
 class RandomFourierEmbed(Module):
     def __init__(self, dim):
@@ -137,11 +162,182 @@ class RandomFourierEmbed(Module):
             nn.Linear(1, dim)
         )
 
-        self.proj.requires_grad_(False)
+        freeze(self.proj)
 
     def forward(self, times):
         rand_proj = self.proj(times)
         return torch.cos(2 * torch.pi * rand_proj)
+
+class SinusoidalEmbed(Module):
+    def __init__(self, dim, min_period = 0.004, max_period = 4.0):
+        super().__init__()
+        assert divisible_by(dim, 2)
+
+        fraction = torch.linspace(0., 1., dim // 2, dtype = torch.float64)
+        period = min_period * (max_period / min_period) ** fraction
+        scaling_factor = (2 * math.pi / period).float()
+
+        self.register_buffer('scaling_factor', scaling_factor, persistent = False)
+
+    def forward(self, times):
+        fourier = einx.multiply('..., d -> ... d', times, self.scaling_factor.to(times.dtype))
+        return cat((fourier.sin(), fourier.cos()), dim = -1)
+
+# distributional value / q layer and continuous quantile advantage conditioning
+
+class BinnedValueLayer(Module):
+    def __init__(
+        self,
+        dim,
+        min_value = -1.,
+        max_value = 0.,
+        num_bins = 201
+    ):
+        super().__init__()
+        assert num_bins >= 1
+        assert num_bins == 1 or max_value > min_value, '`max_value` must be greater than `min_value`'
+
+        self.num_bins = num_bins
+
+        self.to_pred = LinearNoBias(dim, num_bins)
+        self.register_buffer('bins', torch.linspace(min_value, max_value, num_bins), persistent = False)
+
+    def project_distribution(
+        self,
+        rewards: Tensor,                  # float[...]
+        next_probs: Tensor | None = None, # float[... bins]
+        dones: Tensor | None = None,      # bool[...] | float[...]
+        gamma: float = 0.99
+    ) -> Tensor: # float[... bins]
+        # c51 bellman projection onto bins
+
+        batch_shape = shape(rewards, '...')
+        num_bins = self.num_bins
+
+        if exists(next_probs):
+            dtype = next_probs.dtype
+        elif rewards.is_floating_point():
+            dtype = rewards.dtype
+        else:
+            dtype = self.bins.dtype
+
+        bins = self.bins.to(device = rewards.device, dtype = dtype)
+
+        if num_bins == 1:
+            return torch.ones((*batch_shape, 1), **device_dtype(bins))
+
+        v_min, v_max = bins[0], bins[-1]
+        delta = (v_max - v_min) / (num_bins - 1)
+
+        rewards = rearrange(rewards.to(dtype), '... -> ... 1')
+
+        if exists(next_probs):
+            not_done = 1.
+            if exists(dones):
+                not_done = rearrange((~dones.bool()).to(dtype), '... -> ... 1')
+
+            atoms = rewards + gamma * not_done * bins
+            probs = next_probs
+        else:
+            atoms = rewards
+            probs = torch.ones_like(rewards)
+
+        pos = clamp((clamp(atoms, v_min, v_max) - v_min) / delta, 0., num_bins - 1)
+
+        lower = pos.floor().long()
+        upper = clamp(lower + 1, hi = num_bins - 1)
+
+        weight_upper = pos - lower.to(dtype)
+        weight_lower = 1. - weight_upper
+
+        projected = torch.zeros((*batch_shape, num_bins), **device_dtype(bins))
+        projected.scatter_add_(-1, lower, probs * weight_lower)
+        projected.scatter_add_(-1, upper, probs * weight_upper)
+
+        return projected
+
+    def cdf(
+        self,
+        logits_or_probs: Tensor, # float[... bins]
+        values: Tensor,          # float[...]
+        is_logits: bool = True
+    ) -> Tensor: # float[...] in [0, 1]
+        # piecewise-linear cdf
+
+        probs = softmax(logits_or_probs) if is_logits else logits_or_probs
+
+        if self.num_bins == 1:
+            return torch.ones_like(values, dtype = probs.dtype)
+
+        bins = self.bins.to(probs)
+        delta = (bins[-1] - bins[0]) / (self.num_bins - 1)
+
+        pos = clamp((values.to(probs.dtype) - (bins[0] - delta)) / delta, 0., self.num_bins)
+        bin_idx = clamp(pos.floor().long(), hi = self.num_bins - 1)
+        frac = clamp(pos - bin_idx.to(probs.dtype), 0., 1.)
+
+        cdf_left = exclusive_cumsum(probs, dim = -1)
+        prob_at_bin = einx.get_at('... [bins], ... -> ...', probs, bin_idx)
+        cdf_at_bin = einx.get_at('... [bins], ... -> ...', cdf_left, bin_idx)
+
+        return clamp(cdf_at_bin + frac * prob_at_bin, 0., 1.)
+
+    def loss_fn(
+        self,
+        logits: Tensor,
+        target: Tensor,
+        reduction = 'mean'
+    ) -> Tensor:
+        if target.ndim == logits.ndim - 1:
+            target = self.project_distribution(target)
+
+        return soft_target_cross_entropy(logits, target, reduction = reduction)
+
+    def forward(
+        self,
+        embed,
+        return_value_and_logits = False
+    ):
+        logits = self.to_pred(embed)
+        prob = softmax(logits)
+
+        values = einsum(prob, self.bins.to(prob), '... bins, bins -> ...')
+
+        if not return_value_and_logits:
+            return values
+
+        return values, logits
+
+ValueReturn = namedtuple('ValueReturn', ['v', 'v_logits', 'q', 'q_logits', 'quantile'])
+
+def to_quantiles(q, batch_size, device):
+    if not exists(q):
+        return torch.zeros((batch_size,), device = device)
+
+    q = cast_tensor(q, dtype = torch.float, device = device)
+
+    if q.ndim == 0:
+        q = repeat(q, '-> b', b = batch_size)
+
+    assert_shape(q, 'b', b = batch_size)
+    return clamp(q, 0., 1.)
+
+def sample_advantage_quantile(
+    quantiles: Tensor, # float[b] in [0, 1]
+    dropout_prob: float = 0.
+) -> tuple[Tensor, Tensor]:
+    # sample upper-tail quantile in [0, p] with weight 2p
+
+    quantiles = clamp(quantiles, 0., 1.)
+    sampled = uniform_like(quantiles, 0., quantiles)
+    weights = 2. * quantiles
+
+    if dropout_prob > 0.:
+        drop = torch.rand_like(quantiles) < dropout_prob
+        sampled = sampled.masked_fill(drop, 0.)
+        weights = weights.masked_fill(drop, 1.)
+
+    return sampled, weights
 
 # regular rmsnorm
 
@@ -220,8 +416,8 @@ class AdaptiveRMSNorm(Module):
 
 # attention
 
-Cache = namedtuple('Cache', ['self_attn_kv', 'gru_hidden', 'seq_len', 'video_hiddens', 'context_mask'])
-Losses = namedtuple('Losses', ['flow', 'state_autoencoder', 'joint_latent_dynamics'])
+Cache = namedtuple('Cache', ['self_attn_kv', 'gru_hidden', 'seq_len', 'video_hiddens', 'context_mask', 'cross_kv'], defaults = (None,))
+Losses = namedtuple('Losses', ['flow', 'state_autoencoder', 'joint_latent_dynamics', 'value', 'q'], defaults = (None, None))
 Intermediates = namedtuple('Intermediates', ['cache', 'joint_state_latent', 'losses'])
 
 class Attention(Module):
@@ -234,21 +430,25 @@ class Attention(Module):
         heads = 8,
         kv_heads = 2,
         attn_gate_value = True,
-        norm_context = False
+        norm_context = False,
+        has_kv_proj = True
     ):
         super().__init__()
         dim_q_inner = dim_head * heads
         dim_kv_inner = dim_head * kv_heads
 
         self.has_attn_gate_value = attn_gate_value
-
-        dim_context = default(dim_context, dim)
-        self.context_norm = nn.RMSNorm(dim_context) if norm_context else nn.Identity()
+        self.has_kv_proj = has_kv_proj
+        self.is_cross_attn = exists(dim_context) or not has_kv_proj
 
         self.scale = dim_head ** -0.5
 
         self.to_queries = LinearNoBias(dim, dim_q_inner)
-        self.to_keys_values = LinearNoBias(dim_context, dim_kv_inner * 2)
+
+        if has_kv_proj:
+            dim_context = default(dim_context, dim)
+            self.context_norm = nn.RMSNorm(dim_context) if norm_context else nn.Identity()
+            self.to_keys_values = LinearNoBias(dim_context, dim_kv_inner * 2)
 
         if attn_gate_value:
             self.attn_gate_value = nn.Sequential(LinearNoBias(dim, heads), Rearrange('b n (g h) -> b g h n 1', h = kv_heads))
@@ -262,16 +462,25 @@ class Attention(Module):
         self.split_kv_heads = Rearrange('b n (h d) -> b h n d', d = dim_head)
         self.merge_heads = Rearrange('b g h n d -> b n (g h d)')
 
+    def project_context_kv(self, context):
+        assert self.has_kv_proj
+
+        context = self.context_norm(context)
+        keys, values = self.to_keys_values(context).chunk(2, dim = -1)
+        keys, values = tuple(self.split_kv_heads(t) for t in (keys, values))
+        return keys, values
+
     def forward(
         self,
         tokens,
         context = None,
         context_mask = None,
+        attn_mask = None,
         kv = None,
         return_kv = False
     ):
+        is_self_attn = not self.is_cross_attn and (not exists(context) or context is tokens)
         context = default(context, tokens)
-        is_self_attn = context is tokens
 
         queries = self.to_queries(tokens)
         queries = self.split_q_heads(queries)
@@ -279,11 +488,9 @@ class Attention(Module):
         if exists(kv) and not is_self_attn:
             keys, values = kv
         else:
-            context = self.context_norm(context)
-            keys, values = self.to_keys_values(context).chunk(2, dim = -1)
-            keys, values = tuple(self.split_kv_heads(t) for t in (keys, values))
+            keys, values = self.project_context_kv(context)
 
-        current_kv = stack((keys, values))
+        current_kv = (keys, values)
 
         if exists(kv) and is_self_attn:
             prev_keys, prev_values = kv
@@ -297,6 +504,10 @@ class Attention(Module):
         if exists(context_mask):
             mask_value = max_neg_value(sim)
             sim = einx.where('b j, b g h i j,', context_mask, sim, mask_value)
+
+        if exists(attn_mask):
+            mask_value = max_neg_value(sim)
+            sim = einx.where('i j, b g h i j,', attn_mask, sim, mask_value)
 
         attn = sim.softmax(dim = -1)
 
@@ -451,6 +662,180 @@ class Critic(Module):
     def forward(self, *args, **kwargs):
         return self.model(*args, **kwargs)
 
+# one-way attention rules inside ValueExpert:
+# token kinds: 0 = state (body / task / joint), 1 = action, 2 = v, 3 = q
+# v and q attend to state (and actions for q), never the other way around
+
+VALUE_ATTN_RULES = (
+    (True,  False, False, False), # state  -> state
+    (True,  True,  False, False), # action -> state, action
+    (True,  False, True,  False), # v      -> state, v
+    (True,  True,  False, True),  # q      -> state, action, q
+)
+
+class ValueExpert(Module):
+    def __init__(
+        self,
+        dim,
+        *,
+        depth,
+        action_chunk_len,
+        embodiment_action_dims,
+        embodiment_joint_state_dims,
+        dim_head = 64,
+        heads = 8,
+        kv_heads = 2,
+        expansion_factor = 4.,
+        num_task_ids = 0,
+        num_body_ids = 0,
+        dim_body_cond = None,
+        value_kwargs: dict = dict()
+    ):
+        super().__init__()
+        self.dim = dim
+
+        self.to_joint_state = ModuleList([Linear(d, dim) for d in embodiment_joint_state_dims])
+        self.to_actions = ModuleList([Linear(d, dim) for d in embodiment_action_dims])
+        self.action_pos_emb = nn.Parameter(torch.randn(action_chunk_len, dim) * 0.02)
+
+        self.task_embed = nn.Embedding(num_task_ids, dim) if num_task_ids > 0 else None
+        self.body_embed = nn.Embedding(num_body_ids, dim) if num_body_ids > 0 else None
+        self.to_body_cond = nn.Linear(dim_body_cond, dim) if exists(dim_body_cond) else None
+
+        self.v_token = nn.Parameter(torch.randn(dim) * 0.02)
+        self.q_token = nn.Parameter(torch.randn(dim) * 0.02)
+
+        self.register_buffer('attn_rules', tensor(VALUE_ATTN_RULES, dtype = torch.bool), persistent = False)
+
+        self.layers = ModuleList([])
+
+        for _ in range(depth):
+            self.layers.append(ModuleList([
+                nn.RMSNorm(dim),
+                Attention(dim = dim, dim_head = dim_head, heads = heads, kv_heads = kv_heads, has_kv_proj = False),
+                nn.RMSNorm(dim),
+                Attention(dim = dim, dim_head = dim_head, heads = heads, kv_heads = kv_heads),
+                nn.RMSNorm(dim),
+                SwiGLUFeedForward(dim = dim, expansion_factor = expansion_factor)
+            ]))
+
+        self.final_norm = nn.RMSNorm(dim)
+
+        self.to_v = BinnedValueLayer(dim, **value_kwargs)
+        self.to_q = BinnedValueLayer(dim, **value_kwargs)
+
+    def loss_fn(
+        self,
+        value_out: ValueReturn,
+        *,
+        rewards: Tensor | None = None,
+        next_value_probs: Tensor | None = None,
+        dones: Tensor | None = None,
+        gamma: float = 0.99,
+        returns: Tensor | None = None,
+        return_value_loss: bool = True,
+        return_q_loss: bool = True,
+        reduction: str = 'mean'
+    ) -> tuple[Tensor | None, Tensor | None]:
+        assert exists(rewards) ^ exists(returns), 'pass either rewards (TD) or returns (MC), not both'
+
+        if exists(rewards):
+            target_probs = self.to_v.project_distribution(rewards, next_probs = next_value_probs, dones = dones, gamma = gamma)
+        else:
+            target_probs = self.to_v.project_distribution(returns)
+
+        v_loss = None
+        if return_value_loss and exists(value_out.v_logits):
+            v_loss = self.to_v.loss_fn(value_out.v_logits, target_probs, reduction = reduction)
+
+        q_loss = None
+        if return_q_loss and exists(value_out.q_logits):
+            q_loss = self.to_q.loss_fn(value_out.q_logits, target_probs, reduction = reduction)
+
+        return v_loss, q_loss
+
+    def forward(
+        self,
+        joint_state,
+        cross_kv,
+        *,
+        actions = None,
+        body_id = 0,
+        body_cond = None,
+        task_ids = None,
+        context_mask = None,
+        compute_v = True,
+        compute_q = True
+    ) -> ValueReturn:
+        body_id = int(body_id)
+        batch = size(joint_state, '[b] ...')
+        device = joint_state.device
+
+        with_q = exists(actions) and compute_q
+        assert compute_v or with_q, 'must compute at least one of v or q'
+
+        # pack tokens: [state (body?, task?, joint), actions?, v?, q?]
+
+        joint_token = self.to_joint_state[body_id](joint_state)
+        empty = joint_token.new_empty((batch, 0, self.dim))
+
+        assert not (exists(body_cond) and exists(self.body_embed)), 'cannot give `body_cond` when `num_body_ids` is set, use one or the other'
+
+        body_token = empty
+        if exists(self.body_embed):
+            body_token = repeat(self.body_embed.weight[body_id], 'd -> b d', b = batch)
+        elif exists(body_cond):
+            assert exists(self.to_body_cond)
+            body_token = self.to_body_cond(body_cond)
+
+        task_token = empty
+        if exists(task_ids):
+            assert exists(self.task_embed)
+            task_token = self.task_embed(task_ids)
+
+        v_token = repeat(self.v_token, 'd -> b d', b = batch) if compute_v else empty
+
+        if with_q:
+            action_tokens = self.to_actions[body_id](actions) + self.action_pos_emb
+            q_token = repeat(self.q_token, 'd -> b d', b = batch)
+        else:
+            action_tokens = empty
+            q_token = empty
+
+        state_tokens, _ = pack_with_inverse((body_token, task_token, joint_token), 'b * d')
+        tokens, inverse_pack = pack_with_inverse((state_tokens, action_tokens, v_token, q_token), 'b * d')
+
+        # strict one-way mask: v and q attend to state (and actions for q), never the other way around
+
+        counts = tensor((size(state_tokens, 'b [n] d'), size(action_tokens, 'b [n] d'), int(compute_v), int(with_q)), device = device)
+        kinds = torch.arange(4, device = device).repeat_interleave(counts)
+        attn_mask = self.attn_rules[rearrange(kinds, 'i -> i 1'), rearrange(kinds, 'j -> 1 j')]
+
+        # MoT value expert layers sharing projected video cross-attention kv
+
+        for (cross_norm, cross_attn, attn_norm, attn, ff_norm, ff), layer_kv in zip(self.layers, cross_kv):
+            tokens = tokens + cross_attn(cross_norm(tokens), kv = layer_kv, context_mask = context_mask)
+            tokens = tokens + attn(attn_norm(tokens), attn_mask = attn_mask)
+            tokens = tokens + ff(ff_norm(tokens))
+
+        tokens = self.final_norm(tokens)
+
+        _, _, v_embed, q_embed = inverse_pack(tokens)
+
+        v_value, v_logits = (None, None)
+        if compute_v:
+            v_value, v_logits = self.to_v(v_embed, return_value_and_logits = True)
+
+        q_value, q_logits = (None, None)
+        if with_q:
+            q_value, q_logits = self.to_q(q_embed, return_value_and_logits = True)
+
+        quantile = None
+        if exists(v_logits) and exists(q_value):
+            quantile = self.to_v.cdf(v_logits, q_value)
+
+        return ValueReturn(v_value, v_logits, q_value, q_logits, quantile)
+
 # classes
 
 class MimicVideo(Module):
@@ -467,6 +852,7 @@ class MimicVideo(Module):
         depth = 8,
         dim_head = 64,
         heads = 8,
+        kv_heads = 2,
         attention_residual_heads = 4,
         attention_residual_dim_head = 64,
         expansion_factor = 4.,
@@ -484,6 +870,12 @@ class MimicVideo(Module):
         num_task_ids = 0,
         num_advantage_ids = 0,
         advantage_cfg_dropout = 0.25,
+        advantage_cond: bool | None = None,
+        advantage_dropout_prob = 0.,
+        has_value_expert = False,
+        dim_value_expert = None,
+        value_expert_kwargs: dict = dict(),
+        value_loss_weight = 1.,
         num_body_ids = 0,
         dim_body_cond = None,
         extracted_video_layer_indices: list[int] | None = None,
@@ -535,15 +927,7 @@ class MimicVideo(Module):
         self.action_shapes = [(action_chunk_len, d) for d in embodiment_action_dims]
         self.action_shape = self.action_shapes[0] # back compat
 
-        self.action_normalizer = None
-
-        if exists(action_mean_std):
-            if is_tensor(action_mean_std):
-                action_mean_std = [action_mean_std]
-
-            assert len(action_mean_std) == self.num_embodiments, 'must be one (mean, std) pair per embodiment'
-
-            self.action_normalizer = ModuleList([Normalizer(*m) for m in action_mean_std])
+        self.action_normalizer = build_normalizers(action_mean_std, self.num_embodiments)
 
         # joint dim
 
@@ -557,15 +941,7 @@ class MimicVideo(Module):
 
         self.view_emb = nn.Parameter(torch.randn(num_video_viewpoints, dim_video_hidden) * 1e-2) if num_video_viewpoints > 1 else None
 
-        self.joint_normalizer = None
-
-        if exists(joint_mean_std):
-            if is_tensor(joint_mean_std):
-                joint_mean_std = [joint_mean_std]
-
-            assert len(joint_mean_std) == self.num_embodiments, 'must be one (mean, std) pair per embodiment'
-
-            self.joint_normalizer = ModuleList([Normalizer(*m) for m in joint_mean_std])
+        self.joint_normalizer = build_normalizers(joint_mean_std, self.num_embodiments)
 
         # flow related
 
@@ -616,8 +992,8 @@ class MimicVideo(Module):
 
         for _ in range(depth):
 
-            attn = Attention(dim = dim, dim_head = dim_head, heads = heads)
-            cross_attn = Attention(dim = dim, dim_head = dim_head, dim_context = dim_video_hidden, heads = heads, norm_context = True)
+            attn = Attention(dim = dim, dim_head = dim_head, heads = heads, kv_heads = kv_heads)
+            cross_attn = Attention(dim = dim, dim_head = dim_head, dim_context = dim_video_hidden, heads = heads, kv_heads = kv_heads, norm_context = True)
             ff = SwiGLUFeedForward(dim = dim, expansion_factor = expansion_factor)
 
             # norms
@@ -685,6 +1061,44 @@ class MimicVideo(Module):
         self.body_embed = nn.Embedding(num_body_ids, dim) if num_body_ids > 0 else None
         self.to_body_cond = nn.Linear(dim_body_cond, dim) if exists(dim_body_cond) else None
 
+        # continuous quantile advantage conditioning and optional MoT value / q expert
+
+        self.has_value_expert = has_value_expert
+        self.can_advantage_cond = default(advantage_cond, has_value_expert)
+
+        assert not (not is_flow_model and has_value_expert), 'non-flow actor / critic cannot attach a value expert'
+        assert not (num_advantage_ids > 0 and self.can_advantage_cond), 'use either continuous `advantage_cond` or discrete `num_advantage_ids`, not both'
+
+        self.advantage_dropout_prob = advantage_dropout_prob
+        self.value_loss_weight = value_loss_weight
+
+        if self.can_advantage_cond:
+            self.to_advantage_token = nn.Sequential(
+                SinusoidalEmbed(dim),
+                create_mlp(dim_in = dim, dim = dim, depth = 2, activation = nn.SiLU()),
+                Rearrange('b d -> b 1 d')
+            )
+            self.to_action_advantage = nn.Linear(dim, dim)
+
+        self.value_expert = None
+
+        if has_value_expert:
+            self.value_expert = ValueExpert(
+                dim = default(dim_value_expert, dim),
+                depth = depth,
+                action_chunk_len = action_chunk_len,
+                embodiment_action_dims = self.embodiment_action_dims,
+                embodiment_joint_state_dims = self.embodiment_joint_state_dims,
+                dim_head = dim_head,
+                heads = heads,
+                kv_heads = kv_heads,
+                expansion_factor = expansion_factor,
+                num_task_ids = num_task_ids,
+                num_body_ids = num_body_ids,
+                dim_body_cond = dim_body_cond,
+                value_kwargs = value_expert_kwargs
+            )
+
         # allow for researchers to explore beyond just one layer of pretrained
         # we should also open up research into multiple pretrained models eventually
 
@@ -749,6 +1163,8 @@ class MimicVideo(Module):
         kwargs.update(
             is_flow_model = False,
             model_output_clean = False,
+            has_value_expert = False,
+            advantage_cond = False,
             pred_head = pred_head,
             **override_model_kwargs
         )
@@ -777,6 +1193,8 @@ class MimicVideo(Module):
         kwargs.update(
             is_flow_model = False,
             model_output_clean = False,
+            has_value_expert = False,
+            advantage_cond = False,
             pred_head = pred_head,
             **override_model_kwargs
         )
@@ -788,19 +1206,178 @@ class MimicVideo(Module):
     # only action parameters
 
     def action_parameters(self):
-        video_model_params = set(self.video_predict_wrapper.parameters()) if exists(self.video_predict_wrapper) else {}
+        video_model_params = set(self.video_predict_wrapper.parameters()) if exists(self.video_predict_wrapper) else set()
         return set(self.parameters()) - video_model_params
 
     @property
     def device(self):
         return self.zero.device
 
+    def encode_video(
+        self,
+        batch,
+        *,
+        is_training = False,
+        cache = None,
+        video = None,
+        audio = None,
+        video_hiddens = None,
+        context_mask = None,
+        context_frames = 0,
+        video_frames_mask = None,
+        time_video_denoise = None,
+        predict_num_future_latents = 0,
+        prompts = None,
+        prompt_token_ids = None,
+        detach_video_hiddens = False,
+        no_grad_video_model_forward = False,
+        **_
+    ):
+        if exists(time_video_denoise):
+            time_video_denoise = cast_tensor(time_video_denoise, dtype = torch.float, device = self.device)
+            if time_video_denoise.ndim == 0:
+                time_video_denoise = repeat(time_video_denoise, '-> b', b = batch)
+            assert size(time_video_denoise, '[b] ...') == batch
+        elif is_training:
+            time_video_denoise = logit_normal_sample(self.video_time_denoise_mu, self.video_time_denoise_sigma, batch, device = self.device)
+        else:
+            time_video_denoise = torch.zeros((batch,), device = self.device)
+
+        if exists(cache) and exists(cache.video_hiddens):
+            return cache.video_hiddens, default(cache.context_mask, context_mask), time_video_denoise
+
+        assert exists(video) ^ exists(video_hiddens)
+
+        # handle multi-view
+
+        has_multi_view = exists(video) and video.ndim == 6
+        num_views = size(video, 'b [v] ...') if has_multi_view else 1
+
+        if has_multi_view:
+            assert num_views == self.num_video_viewpoints
+
+            video = rearrange(video, 'b v ... -> (b v) ...')
+
+            if exists(audio):
+                audio = repeat(audio, 'b ... -> (b v) ...', v = num_views)
+
+            if exists(prompts):
+                if isinstance(prompts, str):
+                    prompts = [prompts] * (batch * num_views)
+                else:
+                    prompts = [p for p in prompts for _ in range(num_views)]
+
+        if not exists(video_hiddens):
+            assert exists(self.video_predict_wrapper), '`video_predict_wrapper` must be passed in if raw video is passed into MimicVideo'
+            assert exists(prompts) ^ exists(prompt_token_ids)
+
+            video_forward_wrap = eval_no_grad if no_grad_video_model_forward else identity
+
+            video_timestep = repeat(time_video_denoise, 'b -> (b v)', v = num_views) if has_multi_view else time_video_denoise
+
+            video_forward_kwargs = dict(
+                prompts = prompts,
+                prompt_token_ids = prompt_token_ids,
+                timestep = video_timestep,
+                predict_num_future_latents = predict_num_future_latents,
+                context_frames = context_frames,
+                video_frames_mask = video_frames_mask
+            )
+
+            if exists(audio):
+                video_forward_kwargs.update(audio = audio)
+
+            out = video_forward_wrap(self.video_predict_wrapper)(video, **video_forward_kwargs)
+
+            if context_frames > 0 or exists(video_frames_mask):
+                video_hiddens, context_mask = out
+            else:
+                video_hiddens = out
+
+            video_hiddens = tree_map_tensor(lambda t: t.to(self.device).float(), video_hiddens) # maybe bfloat to float32
+            video_hiddens = tree_map_tensor(lambda t: pack_with_inverse(t, 'b * d')[0], video_hiddens)
+
+            if exists(context_mask):
+                context_mask = context_mask.to(self.device)
+
+                if has_multi_view:
+                    context_mask = rearrange(context_mask, '(b v) n -> b (v n)', v = num_views)
+
+            if has_multi_view and exists(self.view_emb):
+
+                def process_multi_view(t):
+                    t = rearrange(t, '(b v) n d -> b v n d', v = num_views)
+                    t = einx.add('b v n d, v d -> b v n d', t, self.view_emb)
+                    return rearrange(t, 'b v n d -> b (v n) d')
+
+                video_hiddens = tree_map_tensor(process_multi_view, video_hiddens)
+
+        if detach_video_hiddens:
+            video_hiddens = tree_map_detach(video_hiddens)
+
+        if not isinstance(video_hiddens, list):
+            video_hiddens = [video_hiddens]
+
+        return video_hiddens, context_mask, time_video_denoise
+
+    def project_video_cross_kv(self, video_hiddens):
+        return [
+            cross_attn.project_context_kv(video_hiddens[layer_idx])
+            for (_, _, cross_attn, *_), layer_idx in zip(self.layers, self.extracted_video_layer_indices)
+        ]
+
+    def forward_value_expert(
+        self,
+        *,
+        joint_state,
+        actions = None,
+        body_id = 0,
+        body_cond = None,
+        task_ids = None,
+        compute_v = True,
+        compute_q = True,
+        knowledge_insulate = False,
+        **video_kwargs
+    ) -> ValueReturn:
+        assert exists(self.value_expert), '`has_value_expert` must be set to True'
+
+        body_id = int(body_id)
+        batch = size(joint_state, '[b] ...')
+
+        if exists(actions):
+            assert shape(actions, '... h w -> h w') == self.action_shapes[body_id]
+            actions = maybe_normalize(self.action_normalizer, actions, body_id)
+
+        joint_state = maybe_normalize(self.joint_normalizer, joint_state, body_id)
+
+        if knowledge_insulate:
+            video_kwargs['detach_video_hiddens'] = True
+
+        video_hiddens, context_mask, _ = self.encode_video(batch, is_training = False, **video_kwargs)
+
+        cross_kv = self.project_video_cross_kv(video_hiddens)
+
+        if knowledge_insulate:
+            cross_kv = tree_map_detach(cross_kv)
+
+        return self.value_expert(
+            joint_state,
+            cross_kv,
+            actions = actions,
+            body_id = body_id,
+            body_cond = body_cond,
+            task_ids = task_ids,
+            context_mask = context_mask,
+            compute_v = compute_v,
+            compute_q = compute_q
+        )
+
     @torch.no_grad()
     @temp_eval
     def sample(
         self,
         steps = 16,
-        batch_size = 1,
+        batch_size = None,
         prefix_action_chunk = None,
         disable_progress_bar = False,
         predict_num_future_latents = 1,
@@ -808,15 +1385,29 @@ class MimicVideo(Module):
         return_rl_token = False,
         num_cached_steps = 1,
         body_id = 0,               # which embodiment to generate actions for
+        advantage_quantiles = None,
+        cond_scale = 0.,
+        qgf_scale = 0.,            # test-time QGF (https://arxiv.org/abs/2606.11087)
         **kwargs
     ):
         assert predict_num_future_latents > 0
         assert steps <= self.max_sample_steps, f'`steps` must be at most `max_sample_steps` ({self.max_sample_steps})'
+        assert cond_scale >= 0., 'classifier free guidance scaling must be non-negative'
+
+        use_qgf = qgf_scale > 0.
+        assert not use_qgf or self.has_value_expert, 'qgf requires `has_value_expert = True`'
 
         if return_rl_token:
             assert num_cached_steps >= 1, '`num_cached_steps` must be at least 1 if `return_rl_token` is given'
 
         body_id = int(body_id)
+
+        joint_state = kwargs.get('joint_state')
+
+        if exists(noise_latents):
+            batch_size = size(noise_latents, '[b] ...')
+        elif not exists(batch_size):
+            batch_size = size(joint_state, '[b] ...') if exists(joint_state) else 1
 
         # embodiment related
         # select out the projections belonging to the given body, a batch is for a single body
@@ -837,7 +1428,7 @@ class MimicVideo(Module):
             prefix_len = size(prefix_action_chunk, 'b [n] ...')
             assert prefix_len < self.action_chunk_len
 
-            maybe_normed_prefix = normalizer.normalize(prefix_action_chunk) if exists(normalizer) else prefix_action_chunk
+            maybe_normed_prefix = maybe_normalize(self.action_normalizer, prefix_action_chunk, body_id)
 
             times = repeat(times, 'steps -> steps b n', b = batch_size, n = self.action_chunk_len).clone()
             times[..., :prefix_len] = 1.
@@ -851,17 +1442,21 @@ class MimicVideo(Module):
 
         # denoise
 
-        denoised, intermediates = self._flow_ode_solve(
-            noise_latents,
-            times,
-            delta,
-            body_id = body_id,
-            num_cached_steps = num_cached_steps,
-            predict_num_future_latents = predict_num_future_latents,
-            disable_progress_bar = disable_progress_bar,
-            prefix = (maybe_normed_prefix, prefix_len) if inpainting else None,
-            **kwargs
-        )
+        with frozen(self) if use_qgf else nullcontext():
+            denoised, intermediates = self._flow_ode_solve(
+                noise_latents,
+                times,
+                delta,
+                body_id = body_id,
+                num_cached_steps = num_cached_steps,
+                predict_num_future_latents = predict_num_future_latents,
+                disable_progress_bar = disable_progress_bar,
+                prefix = (maybe_normed_prefix, prefix_len) if inpainting else None,
+                advantage_quantiles = advantage_quantiles,
+                cond_scale = cond_scale,
+                qgf_scale = qgf_scale,
+                **kwargs
+            )
 
         # handle action inverse norm
 
@@ -893,23 +1488,102 @@ class MimicVideo(Module):
         predict_num_future_latents = 1,
         disable_progress_bar = False,
         prefix = None,
+        advantage_quantiles = None,
+        cond_scale = 0.,
+        qgf_scale = 0.,
         **kwargs
     ):
         prefix_actions, prefix_len = default(prefix, (None, 0))
+        batch = size(denoised, '[b] ...')
+
+        has_quantile_cond = (
+            self.can_advantage_cond
+            and exists(advantage_quantiles)
+            and cast_tensor(advantage_quantiles).gt(0.).any().item()
+        )
+
+        use_cfg = cond_scale > 0. and has_quantile_cond
+        use_qgf = qgf_scale > 0.
+
+        # encode video hiddens and project cross-attention kv once for all ode steps
+
+        user_cache = kwargs.pop('cache', None)
+        video_hiddens, context_mask, _ = self.encode_video(
+            batch,
+            is_training = False,
+            cache = user_cache,
+            predict_num_future_latents = predict_num_future_latents,
+            **kwargs
+        )
+
+        cross_kv = user_cache.cross_kv if exists(user_cache) and exists(user_cache.cross_kv) else self.project_video_cross_kv(video_hiddens)
+        ode_cache = Cache((None,) * self.depth, None, 0, video_hiddens, context_mask, cross_kv)
+
+        if use_qgf:
+            qgf_joint = maybe_normalize(self.joint_normalizer, kwargs['joint_state'], body_id)
+            qgf_cross_kv = tree_map_detach(cross_kv)
 
         intermediates = None
+        uncond_intermediates = None
 
         for step_idx, time in enumerate(tqdm(times, disable = disable_progress_bar)):
 
             if exists(prefix_actions):
                 denoised[:, :prefix_len] = prefix_actions
 
-            cache_accumulation_step = step_idx >= (len(times) - num_cached_steps)
+            cache_step = step_idx >= (len(times) - num_cached_steps)
 
-            if cache_accumulation_step:
-                pred_flow, intermediates = self.forward(actions = denoised, time = time, body_id = body_id, intermediates = intermediates, predict_num_future_latents = predict_num_future_latents, return_intermediates = True, **kwargs)
-            else:
-                pred_flow = self.forward(actions = denoised, time = time, body_id = body_id, predict_num_future_latents = predict_num_future_latents, **kwargs)
+            call_kwargs = dict(
+                actions = denoised,
+                time = time,
+                body_id = body_id,
+                return_intermediates = cache_step,
+                **kwargs
+            )
+
+            step_cache = intermediates.cache if (cache_step and exists(intermediates)) else ode_cache
+
+            out = self.forward(
+                advantage_quantiles = advantage_quantiles,
+                cache = step_cache,
+                **call_kwargs
+            )
+
+            pred_flow, intermediates = out if cache_step else (out, intermediates)
+
+            if use_cfg:
+                uncond_cache = uncond_intermediates.cache if (cache_step and exists(uncond_intermediates)) else ode_cache
+
+                uncond_out = self.forward(
+                    advantage_quantiles = 0.,
+                    cache = uncond_cache,
+                    **call_kwargs
+                )
+
+                uncond_flow, uncond_intermediates = uncond_out if cache_step else (uncond_out, uncond_intermediates)
+                pred_flow = pred_flow + cond_scale * (pred_flow - uncond_flow)
+
+            # test-time QGF - https://arxiv.org/abs/2606.11087
+
+            if use_qgf:
+                with torch.enable_grad():
+                    padded_time = pad_right_ndim_to(time, pred_flow.ndim)
+                    clean_actions = (denoised + (1. - padded_time) * pred_flow).detach().requires_grad_(True)
+
+                    value_out = self.value_expert(
+                        qgf_joint,
+                        qgf_cross_kv,
+                        actions = clean_actions,
+                        body_id = body_id,
+                        body_cond = kwargs.get('body_cond'),
+                        task_ids = kwargs.get('task_ids'),
+                        context_mask = context_mask,
+                        compute_v = False,
+                        compute_q = True
+                    )
+
+                    q_grad, = torch_grad(value_out.q.sum(), clean_actions)
+                    pred_flow = pred_flow + qgf_scale * q_grad
 
             denoised = denoised + delta * pred_flow
 
@@ -931,9 +1605,7 @@ class MimicVideo(Module):
         assert inversion_fixed_point_steps >= 1
 
         body_id = int(body_id)
-
-        if exists(self.action_normalizer):
-            actions = self.action_normalizer[body_id].normalize(actions)
+        actions = maybe_normalize(self.action_normalizer, actions, body_id)
 
         # fixed point per euler step - x_k = x_{k+1} - dt * v(x_k, t_k)
         # explicit reverse too coarse for few step flow heads - https://arxiv.org/abs/2607.08877
@@ -942,12 +1614,17 @@ class MimicVideo(Module):
         delta = 1. / steps
         latents = actions
 
+        user_cache = kwargs.pop('cache', None)
+        video_hiddens, context_mask, _ = self.encode_video(batch, is_training = False, cache = user_cache, **kwargs)
+        cross_kv = user_cache.cross_kv if exists(user_cache) and exists(user_cache.cross_kv) else self.project_video_cross_kv(video_hiddens)
+        ode_cache = Cache((None,) * self.depth, None, 0, video_hiddens, context_mask, cross_kv)
+
         for step_idx in tqdm(reversed(range(steps)), disable = disable_progress_bar):
             time = torch.full((batch,), step_idx / steps, device = self.device)
             target = latents
 
             for _ in range(inversion_fixed_point_steps):
-                pred_flow = self.forward(actions = latents, time = time, body_id = body_id, **kwargs)
+                pred_flow = self.forward(actions = latents, time = time, body_id = body_id, cache = ode_cache, **kwargs)
                 latents = target - delta * pred_flow
 
         return latents
@@ -971,6 +1648,12 @@ class MimicVideo(Module):
         task_ids = None,                # (b)
         advantage_ids = None,           # (b)
         dropout_advantage_ids = False,
+        advantage_quantiles = None,     # (b) | float in [0, 1]
+        rewards = None,                 # (b) - TD rewards for distributional value / q loss
+        next_value_probs = None,        # (b bins) - bootstrap target V distribution for TD
+        dones = None,                   # (b) - done mask for TD
+        gamma = 0.99,
+        returns = None,                 # (b) - MC returns for value / q loss
         body_cond = None,               # (b de) - external body cond, e.g. GNN embed of URDF
         video = None,                   # (b t c h w)
         audio = None,                   # (b s) | (b c s) - optional audio waveform from minimax h3
@@ -987,7 +1670,11 @@ class MimicVideo(Module):
         detach_video_hiddens = False,
         no_grad_video_model_forward = False,
         next_joint_state_latent = None,
+        return_flow_loss = True,
+        return_value_loss: bool | None = None,
+        return_q_loss: bool | None = None,
         return_unreduced_loss = False,
+        knowledge_insulate = False,
         intermediates = None,
         cache = None,
         return_intermediates = False,
@@ -996,40 +1683,162 @@ class MimicVideo(Module):
         explore_candidates: int | None = None
     ):
         is_flow_model = self.is_flow_model
+        is_training = not exists(time) and not return_flow
+        is_training_flow = is_training and is_flow_model
 
-        if not is_flow_model:
-            assert exists(actions), 'actions must be given (queries for actor, actual actions for critic)'
+        has_value_targets = exists(rewards) or exists(returns)
+        default_value_loss = self.has_value_expert and is_training_flow and has_value_targets
 
-        assert not exists(self.video_predict_wrapper) or (exists(prompts) ^ exists(prompt_token_ids))
+        return_value_loss = default(return_value_loss, default_value_loss)
+        return_q_loss = default(return_q_loss, default_value_loss and exists(actions))
+        train_value = return_value_loss or return_q_loss
+
+        if train_value:
+            assert self.has_value_expert, '`has_value_expert` must be set to True to compute value or q loss'
+            assert exists(rewards) ^ exists(returns), 'pass either `rewards` (TD) or `returns` (MC) to compute value or q loss'
+
+        assert not is_training_flow or return_flow_loss or train_value, 'at least one loss must be enabled'
+        assert exists(actions) or (is_training_flow and return_value_loss and not return_q_loss and not return_flow_loss), '`actions` are required unless computing only value loss'
+        assert not (exists(advantage_ids) and exists(advantage_quantiles)), 'pass either `advantage_ids` or `advantage_quantiles`, not both'
+        assert not exists(advantage_quantiles) or self.can_advantage_cond, '`advantage_cond` must be enabled to pass `advantage_quantiles`'
 
         # embodiment related
         # select out the projections belonging to the given body, a batch is for a single body
 
         body_id = int(body_id)
 
-        assert shape(actions, '... h w -> h w') == self.action_shapes[body_id]
-
         to_action_tokens = self.to_action_tokens[body_id]
         to_pred = self.to_pred[body_id]
         to_joint_state_token = self.to_joint_state_token[body_id]
 
-        normalizer = self.action_normalizer[body_id] if exists(self.action_normalizer) else None
-        joint_normalizer = self.joint_normalizer[body_id] if exists(self.joint_normalizer) else None
+        if exists(actions):
+            assert shape(actions, '... h w -> h w') == self.action_shapes[body_id]
 
-        if exists(normalizer):
-            actions = normalizer.normalize(actions)
+            if is_training:
+                actions = maybe_normalize(self.action_normalizer, actions, body_id)
 
-        batch, seq_len = shape(actions, 'b n ... -> b n')
-        device = actions.device
+            batch, seq_len = shape(actions, 'b n ... -> b n')
+            device = actions.device
+        else:
+            batch = size(joint_state, '[b] ...')
+            seq_len = self.action_chunk_len
+            device = joint_state.device
+
+        joint_state = maybe_normalize(self.joint_normalizer, joint_state, body_id)
+
         orig_actions = actions
 
-        is_training = not exists(time) and not return_flow
+        # handle caching and video hiddens
+
+        if exists(intermediates):
+            cache = default(cache, intermediates.cache)
+
+        prev_self_kv, prev_gru_hidden, prev_seq_len, _, _, cached_cross_kv = cache if exists(cache) else ((None,) * self.depth, None, 0, None, None, None)
+
+        video_hiddens, context_mask, time_video_denoise = self.encode_video(
+            batch,
+            is_training = is_training,
+            cache = cache,
+            video = video,
+            audio = audio,
+            video_hiddens = video_hiddens,
+            context_mask = context_mask,
+            context_frames = context_frames,
+            video_frames_mask = video_frames_mask,
+            time_video_denoise = time_video_denoise,
+            predict_num_future_latents = predict_num_future_latents,
+            prompts = prompts,
+            prompt_token_ids = prompt_token_ids,
+            detach_video_hiddens = detach_video_hiddens or knowledge_insulate,
+            no_grad_video_model_forward = no_grad_video_model_forward
+        )
+
+        # optional MoT value / q expert pass (shares projected video cross-attn kv)
+
+        on_the_fly_quantile = (
+            self.has_value_expert
+            and self.can_advantage_cond
+            and is_training_flow
+            and return_flow_loss
+            and not exists(advantage_quantiles)
+            and not exists(advantage_ids)
+        )
+        run_value_expert = self.has_value_expert and is_training_flow and (train_value or on_the_fly_quantile)
+
+        v_loss = q_loss = value_out = None
+        cross_kv = cached_cross_kv
+
+        if run_value_expert:
+            if not exists(cross_kv):
+                cross_kv = self.project_video_cross_kv(video_hiddens)
+
+            value_cross_kv = tree_map_detach(cross_kv) if (knowledge_insulate or not train_value) else cross_kv
+
+            with nullcontext() if train_value else torch.no_grad():
+                value_out = self.value_expert(
+                    joint_state,
+                    value_cross_kv,
+                    actions = orig_actions,
+                    body_id = body_id,
+                    body_cond = body_cond,
+                    task_ids = task_ids,
+                    context_mask = context_mask,
+                    compute_v = return_value_loss or on_the_fly_quantile,
+                    compute_q = return_q_loss or on_the_fly_quantile
+                )
+
+            if train_value:
+                v_loss, q_loss = self.value_expert.loss_fn(
+                    value_out,
+                    rewards = rewards,
+                    next_value_probs = next_value_probs,
+                    dones = dones,
+                    gamma = gamma,
+                    returns = returns,
+                    return_value_loss = return_value_loss,
+                    return_q_loss = return_q_loss,
+                    reduction = 'none' if return_unreduced_loss else 'mean'
+                )
+
+            if not return_flow_loss:
+                zero = repeat(self.zero, '-> b', b = batch) if return_unreduced_loss else self.zero
+                v_loss = default(v_loss, zero)
+                q_loss = default(q_loss, zero)
+
+                state_autoencoder_loss = self.state_autoencoder(
+                    video_hiddens[self.state_autoencoder_video_layer_index],
+                    return_unreduced_loss = return_unreduced_loss
+                ) if exists(self.state_autoencoder) else zero
+
+                total_loss = (
+                    state_autoencoder_loss * self.state_autoencoder_loss_weight +
+                    (v_loss + q_loss) * self.value_loss_weight
+                )
+
+                if not return_intermediates:
+                    return total_loss
+
+                losses = Losses(zero, state_autoencoder_loss, zero, v_loss, q_loss)
+                out_cache = Cache(None, None, prev_seq_len, video_hiddens, context_mask, cross_kv)
+                return total_loss, Intermediates(out_cache, None, losses)
+
+        # continuous quantile advantage conditioning
+
+        quantiles = flow_loss_weights = None
+
+        if self.can_advantage_cond:
+            quantiles = value_out.quantile.detach() if on_the_fly_quantile else to_quantiles(advantage_quantiles, batch, device)
+
+            if self.training and is_training_flow and (on_the_fly_quantile or exists(advantage_quantiles)):
+                quantiles, flow_loss_weights = sample_advantage_quantile(quantiles, self.advantage_dropout_prob)
+
+        orig_cross_kv = cross_kv
 
         # explorative modeling related
 
         explore_candidates = default(explore_candidates, self.explore_candidates)
 
-        if not (is_training and is_flow_model):
+        if not is_training_flow:
             explore_candidates = 1
 
         is_explorative = explore_candidates > 1
@@ -1041,110 +1850,6 @@ class MimicVideo(Module):
 
         split_candidates = partial(rearrange, pattern = '(b k) ... -> b k ...', k = explore_candidates)
 
-        # handle multi-view
-
-        has_multi_view = exists(video) and video.ndim == 6
-        num_views = size(video, 'b [v] ...') if has_multi_view else 1
-
-        if has_multi_view:
-            assert num_views == self.num_video_viewpoints
-
-            video = rearrange(video, 'b v ... -> (b v) ...')
-
-            if exists(audio):
-                audio = repeat(audio, 'b ... -> (b v) ...', v = num_views)
-
-            if exists(prompts):
-                if isinstance(prompts, str):
-                    prompts = [prompts] * (batch * num_views)
-                else:
-                    prompts = [p for p in prompts for _ in range(num_views)]
-
-            if exists(time_video_denoise):
-                num_time_steps = size(time_video_denoise, '[b] ...')
-                assert num_time_steps == batch
-
-        if not exists(time_video_denoise):
-            if is_training:
-                time_video_denoise = logit_normal_sample(self.video_time_denoise_mu, self.video_time_denoise_sigma, batch, device = self.device)
-            else:
-                time_video_denoise = cast_tensor(0., device = self.device)
-
-            if time_video_denoise.ndim == 0:
-                time_video_denoise = rearrange(time_video_denoise, '-> 1')
-
-            num_time_steps = size(time_video_denoise, '[b] ...')
-
-            if num_time_steps != batch:
-                time_video_denoise = repeat(time_video_denoise, '1 -> b', b = batch)
-
-        if not exists(cache):
-            # handle maybe extraction of video hiddens
-            # only if cache is not given
-
-            assert exists(video) ^ exists(video_hiddens)
-
-            if not exists(video_hiddens):
-                assert exists(self.video_predict_wrapper), f'`video_predict_wrapper` must be passed in if raw video is passed into MimicVideo'
-
-                video_forward_wrap = eval_no_grad if no_grad_video_model_forward else identity
-
-                video_timestep = time_video_denoise
-                if has_multi_view:
-                    video_timestep = repeat(time_video_denoise, 'b -> (b v)', v = num_views)
-
-                video_forward_kwargs = dict(
-                    prompts = prompts,
-                    prompt_token_ids = prompt_token_ids,
-                    timestep = video_timestep,
-                    predict_num_future_latents = predict_num_future_latents,
-                    context_frames = context_frames,
-                    video_frames_mask = video_frames_mask
-                )
-
-                if exists(audio):
-                    video_forward_kwargs.update(audio = audio)
-
-                out = video_forward_wrap(self.video_predict_wrapper)(video, **video_forward_kwargs)
-
-                if context_frames > 0 or exists(video_frames_mask):
-                    video_hiddens, context_mask = out
-                else:
-                    video_hiddens = out
-
-                video_hiddens = tree_map_tensor(lambda t: t.to(self.device).float(), video_hiddens) # maybe bfloat to float32
-
-                video_hiddens = tree_map_tensor(lambda t: pack_with_inverse(t, 'b * d')[0], video_hiddens)
-
-                if exists(context_mask):
-                    context_mask = context_mask.to(self.device)
-
-                    if has_multi_view:
-                        context_mask = rearrange(context_mask, '(b v) n -> b (v n)', v = num_views)
-
-                if has_multi_view and exists(self.view_emb):
-
-                    def process_multi_view(t):
-                        t = rearrange(t, '(b v) n d -> b v n d', v = num_views)
-
-                        # add view embeddings
-
-                        t = einx.add('b v n d, v d -> b v n d', t, self.view_emb)
-
-                        # cross attend to all video hiddens across views - todo: make it an option to do cross attention layer per view
-
-                        return rearrange(t, 'b v n d -> b (v n) d')
-
-                    video_hiddens = tree_map_tensor(process_multi_view, video_hiddens)
-
-            # handle video hiddens
-
-            if detach_video_hiddens:
-                video_hiddens = tree_map_tensor(lambda t: t.detach(), video_hiddens)
-
-            if not isinstance(video_hiddens, list):
-                video_hiddens = [video_hiddens]
-
         # repeat inputs for explorative candidates if enabled
 
         (
@@ -1153,9 +1858,11 @@ class MimicVideo(Module):
             joint_state,
             task_ids,
             advantage_ids,
+            quantiles,
             body_cond,
             context_mask,
             video_hiddens,
+            cross_kv,
             time_video_denoise,
             next_joint_state_latent
         ) = expand_candidates((
@@ -1164,25 +1871,14 @@ class MimicVideo(Module):
             joint_state,
             task_ids,
             advantage_ids,
+            quantiles,
             body_cond,
             context_mask,
             video_hiddens,
+            cross_kv,
             time_video_denoise,
             next_joint_state_latent
         ))
-
-        # handle caching
-
-        if exists(intermediates):
-            cache = default(cache, intermediates.cache)
-
-        prev_self_kv, prev_gru_hidden, prev_seq_len, cached_video_hiddens, cached_context_mask = cache if exists(cache) else ((None,) * self.depth, None, 0, None, None)
-
-        if exists(cached_video_hiddens):
-            video_hiddens = cached_video_hiddens
-
-        if exists(cached_context_mask):
-            context_mask = cached_context_mask
 
         next_cached_self_attn_kv = []
 
@@ -1191,7 +1887,7 @@ class MimicVideo(Module):
         if exists(time) and isinstance(time, (int, float)):
             time = torch.full_like(actions[:, 0, 0], time)
 
-        if is_training and is_flow_model:
+        if is_training_flow:
 
             if not exists(time):
                 time = sample_flow_times(batch, s = self.sample_time_s, device = device)
@@ -1224,7 +1920,7 @@ class MimicVideo(Module):
             action_time = time
 
             if action_time.ndim == 0:
-                action_time = repeat(action_time, ' -> b ', b = batch)
+                action_time = repeat(action_time, ' -> b ', b = size(noised, '[b] ...'))
 
             # maybe train time rtc
 
@@ -1243,7 +1939,7 @@ class MimicVideo(Module):
                 action_loss_mask = ~action_prefix_mask
 
             if time.ndim == 0:
-                time = repeat(time, '-> b', b = batch)
+                time = repeat(time, '-> b', b = size(noised, '[b] ...'))
 
             if time.ndim == 2:
                 time_video_denoise = repeat(time_video_denoise, 'b -> b n', n = size(time, 'b [n]'))
@@ -1253,6 +1949,7 @@ class MimicVideo(Module):
         # embed
 
         tokens = to_action_tokens(noised)
+        num_tokens = size(tokens, '[b] ...')
 
         # setup empty tokens for various packed condition tokens
 
@@ -1263,7 +1960,6 @@ class MimicVideo(Module):
         register_tokens = empty_token
 
         if self.has_register_tokens:
-            num_tokens = size(tokens, '[b] ...')
             register_tokens = repeat(self.register_tokens, 'n d -> b n d', b = num_tokens)
 
         # one layer of rnn for actions
@@ -1271,10 +1967,7 @@ class MimicVideo(Module):
         rnn_out, gru_hidden = self.rnn(tokens, prev_gru_hidden)
         tokens = rnn_out + tokens
 
-        #  mask joint state token for proprioception masking training
-
-        if exists(joint_normalizer):
-            joint_state = joint_normalizer.normalize(joint_state)
+        # mask joint state token for proprioception masking training
 
         joint_state_token = to_joint_state_token(joint_state)
 
@@ -1296,7 +1989,10 @@ class MimicVideo(Module):
 
         advantage_embed = empty_token
 
-        if exists(advantage_ids):
+        if self.can_advantage_cond:
+            advantage_embed = self.to_advantage_token(quantiles)
+            tokens = tokens + self.to_action_advantage(advantage_embed)
+        elif exists(advantage_ids):
             assert exists(self.advantage_embed)
 
             advantage_ids = advantage_ids + 1 # 0 for dropout
@@ -1317,11 +2013,14 @@ class MimicVideo(Module):
         assert not (exists(body_cond) and exists(self.body_embed)), 'cannot give `body_cond` when `num_body_ids` is set, use one or the other'
 
         if exists(self.body_embed):
-            body_cond_embed = einx.get_at('[n] d, -> d', self.body_embed.weight, body_id)
-            body_cond_embed = repeat(body_cond_embed, 'd -> b 1 d', b = batch)
+            body_cond_embed = repeat(self.body_embed.weight[body_id], 'd -> b d', b = num_tokens)
         elif exists(body_cond):
             assert exists(self.to_body_cond)
             body_cond_embed = self.to_body_cond(body_cond)
+
+        # pack with action tokens for attention tower
+
+        tokens, inverse_pack = pack_with_inverse((body_cond_embed, advantage_embed, task_embed, joint_state_token, register_tokens, tokens), 'b * d')
 
         # determine time - need to handle the sequence dimension given train time RTC and various conditioning tokens
 
@@ -1329,15 +2028,8 @@ class MimicVideo(Module):
 
         if exists(time):
             if times.ndim == 3:
-                prefix_len = (
-                    1
-                    + int(exists(advantage_ids))
-                    + int(exists(task_ids))
-                    + int(exists(self.body_embed) or exists(body_cond))
-                    + self.num_register_tokens
-                )
-
-                times = pad_at_dim(times, (prefix_len, 0), dim = 1, value = 1.) # handle joint state token on the action
+                prefix_len = size(tokens, 'b [n] d') - seq_len
+                times = pad_left_at_dim(times, prefix_len, dim = 1, value = 1.) # handle conditioning tokens before actions
 
             # fourier embed and mlp to time condition
 
@@ -1348,12 +2040,9 @@ class MimicVideo(Module):
 
                 time_cond = self.to_time_cond(fourier_embed)
 
-        # pack with action tokens for attention tower
-
-        tokens, inverse_pack = pack_with_inverse((body_cond_embed, advantage_embed, task_embed, joint_state_token, register_tokens, tokens), 'b * d')
-
         # transformer layers
 
+        cross_kv_iter = iter(default(cross_kv, ()))
         layer_outputs = [tokens]
 
         for ((
@@ -1374,12 +2063,10 @@ class MimicVideo(Module):
 
             branch_tokens, gate = cross_attn_norm(tokens, time_cond)
 
-            layer_video_hidden = None
+            layer_cross_kv = next(cross_kv_iter, None)
+            layer_video_hidden = video_hiddens[layer_video_hidden_index] if exists(video_hiddens) and not exists(layer_cross_kv) else None
 
-            if exists(video_hiddens):
-                layer_video_hidden = video_hiddens[layer_video_hidden_index]
-
-            cross_attn_out = cross_attn(branch_tokens, context = layer_video_hidden, context_mask = context_mask)
+            cross_attn_out = cross_attn(branch_tokens, context = layer_video_hidden, context_mask = context_mask, kv = layer_cross_kv)
 
             layer_outputs.append(cross_attn_out * gate)
 
@@ -1455,7 +2142,7 @@ class MimicVideo(Module):
 
             out = pred_flow
         else:
-            unreduced_loss = return_unreduced_loss | is_explorative
+            unreduced_loss = return_unreduced_loss or is_explorative or exists(flow_loss_weights)
             reduce_loss_dim = slice(1, None) if unreduced_loss else None
 
             flow_loss = F.mse_loss(pred_flow, flow, reduction = 'none')
@@ -1463,21 +2150,15 @@ class MimicVideo(Module):
 
             # handle no loss
 
-            zero = self.zero
-
-            if unreduced_loss:
-                num_actions = size(actions, '[b] ...')
-                zero = repeat(zero, '-> b', b = num_actions)
-
-            state_autoencoder_loss = joint_latent_dynamics_loss = zero
+            zero = repeat(self.zero, '-> b', b = size(actions, '[b] ...')) if unreduced_loss else self.zero
+            joint_latent_dynamics_loss = zero
 
             # for the rl token
 
-            if exists(self.state_autoencoder):
-                state_autoencoder_loss = self.state_autoencoder(
-                    video_hiddens[self.state_autoencoder_video_layer_index],
-                    return_unreduced_loss = unreduced_loss
-                )
+            state_autoencoder_loss = self.state_autoencoder(
+                video_hiddens[self.state_autoencoder_video_layer_index],
+                return_unreduced_loss = unreduced_loss
+            ) if exists(self.state_autoencoder) else zero
 
             # for next latent prediction on proprioception token, which would have absorbed the state as well
 
@@ -1505,20 +2186,28 @@ class MimicVideo(Module):
                 state_autoencoder_loss = select_best(state_autoencoder_loss)
                 joint_latent_dynamics_loss = select_best(joint_latent_dynamics_loss)
 
+            if exists(flow_loss_weights):
+                flow_loss = flow_loss * flow_loss_weights
+
+            if not return_unreduced_loss:
+                flow_loss, state_autoencoder_loss, joint_latent_dynamics_loss = map(torch.mean, (flow_loss, state_autoencoder_loss, joint_latent_dynamics_loss))
+
+            value_zero = repeat(self.zero, '-> b', b = batch) if return_unreduced_loss else self.zero
+            v_loss = default(v_loss, value_zero)
+            q_loss = default(q_loss, value_zero)
+
             # total loss
 
             total_loss = (
                 flow_loss +
                 state_autoencoder_loss * self.state_autoencoder_loss_weight +
-                joint_latent_dynamics_loss * self.joint_latent_dynamics_loss_weight
+                joint_latent_dynamics_loss * self.joint_latent_dynamics_loss_weight +
+                (v_loss + q_loss) * self.value_loss_weight
             )
-
-            if not return_unreduced_loss:
-                flow_loss, state_autoencoder_loss, joint_latent_dynamics_loss, total_loss = map(torch.mean, (flow_loss, state_autoencoder_loss, joint_latent_dynamics_loss, total_loss))
 
             # loss breakdown
 
-            losses = Losses(flow_loss, state_autoencoder_loss, joint_latent_dynamics_loss)
+            losses = Losses(flow_loss, state_autoencoder_loss, joint_latent_dynamics_loss, v_loss, q_loss)
 
             out = total_loss
 
@@ -1530,6 +2219,6 @@ class MimicVideo(Module):
         if is_explorative:
             joint_state_latent = select_best(joint_state_latent)
 
-        cache = Cache(next_cached_self_attn_kv, gru_hidden, prev_seq_len + seq_len, video_hiddens, context_mask)
+        cache = Cache(next_cached_self_attn_kv, gru_hidden, prev_seq_len + seq_len, video_hiddens, context_mask, orig_cross_kv)
 
         return out, Intermediates(cache, joint_state_latent, losses)
